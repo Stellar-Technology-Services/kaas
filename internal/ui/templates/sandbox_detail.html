@@ -210,7 +210,7 @@ document.addEventListener('click', function (e) {
         <summary class="btn">Destroy…</summary>
         <form method="post" action="/sandboxes/{{.Name}}/actions/destroy" class="card">
           <p class="muted" style="margin:0 0 .5rem">Deletes the VM and its disk permanently. Type <code>{{.Name}}</code> to confirm.</p>
-          <label>Confirm <input name="confirm" placeholder="{{.Name}}" required autocomplete="off"></label>
+          <label>Confirm <input name="confirm" placeholder="{{.Name}}" required autocomplete="off" spellcheck="false" pattern="\s*{{.Name}}\s*" title="type {{.Name}} exactly"></label>
           <label class="muted"><input type="checkbox" name="force"> force: drop the registry row even if the provider delete fails</label>
           <button type="submit" class="bad">Destroy</button>
         </form>

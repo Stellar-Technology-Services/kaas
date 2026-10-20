@@ -85,9 +85,8 @@
   details.danger > form.card { border-color: var(--bad); }
   form.form { display: grid; gap: 1rem; }
   form label { display: grid; gap: .3rem; }
-  form label.radio { grid-template-columns: auto 1fr; align-items: baseline; gap: .5rem; }
-  form label.radio input { margin: 0; }
-  form label.radio strong { margin-right: .4rem; }
+  form label.radio { display: block; padding-left: 1.75em; text-indent: -1.75em; cursor: pointer; }
+  form label.radio input { margin: 0 .5em 0 0; vertical-align: -.1em; }
   form input[type=text], form input:not([type]), form select, form textarea { background: var(--bg); color: var(--accent2); border: 1px solid var(--border); padding: .35rem .5rem; font: inherit; }
   form input:focus, form select:focus, form textarea:focus { outline: none; border-color: var(--text); box-shadow: 0 0 0 1px var(--text); }
   input, select, textarea { accent-color: var(--text); }
@@ -116,6 +115,7 @@
     <a href="/services" {{if eq .Active "services"}}class="active"{{end}}>Services</a>
     <a href="/events" {{if eq .Active "events"}}class="active"{{end}}>Events</a>
     <a href="/jobs" {{if eq .Active "jobs"}}class="active"{{end}}>Jobs</a>
+    <a href="https://stellar-technology-services.github.io/kaas/" target="_blank" rel="noopener">Help</a>
   </nav>
 </header>
 {{end}}
