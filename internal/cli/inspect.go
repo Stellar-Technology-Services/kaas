@@ -8,6 +8,8 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/Stellar-Technology-Services/kaas/internal/daemon"
+	"github.com/Stellar-Technology-Services/kaas/internal/guest"
 	"github.com/Stellar-Technology-Services/kaas/internal/sandbox/contract"
 	"github.com/Stellar-Technology-Services/kaas/internal/state"
 	"github.com/spf13/cobra"
@@ -199,21 +201,50 @@ func newDoctorCmd() *cobra.Command {
 				return fmt.Errorf("app not initialized")
 			}
 			checks := []doctorCheck{}
-			for _, tool := range []string{"colima", "limactl", "ansible", "ansible-playbook", "ansible-galaxy", "secretspec"} {
-				if _, err := exec.LookPath(tool); err != nil {
-					checks = append(checks, doctorCheck{Name: tool, Status: "missing", Detail: err.Error(), Advice: doctorAdvice(tool)})
-				} else {
-					checks = append(checks, doctorCheck{Name: tool, Status: "ok"})
-				}
+			// VM runtime: either limactl (direct Lima) or colima satisfies KaaS.
+			_, hasLima := exec.LookPath("limactl")
+			_, hasColima := exec.LookPath("colima")
+			switch {
+			case hasLima == nil && hasColima == nil:
+				checks = append(checks, doctorCheck{Name: "vm runtime", Status: "ok", Detail: "limactl + colima (provider=" + app.Config.Provider + ")"})
+			case hasLima == nil:
+				checks = append(checks, doctorCheck{Name: "vm runtime", Status: "ok", Detail: "limactl (direct Lima)"})
+			case hasColima == nil:
+				checks = append(checks, doctorCheck{Name: "vm runtime", Status: "ok", Detail: "colima"})
+			default:
+				checks = append(checks, doctorCheck{Name: "vm runtime", Status: "missing", Detail: "neither limactl nor colima found", Advice: doctorAdvice("limactl")})
 			}
 			if runtime.GOOS == "linux" {
 				checks = append(checks, doctorKVMCheck())
 			}
-			ansibleCfg := filepath.Join(app.Config.AnsibleDir(), "ansible.cfg")
-			if _, err := os.Stat(ansibleCfg); err != nil {
-				checks = append(checks, doctorCheck{Name: "ansible assets", Status: "missing", Detail: ansibleCfg, Advice: "run kaas init, or pass a configuration with a valid paths.ansible_dir"})
+			// Unified host daemon check.
+			if daemon.Running(app.Config.DaemonRuntime.Root) {
+				checks = append(checks, doctorCheck{Name: "kaas daemon", Status: "ok", Detail: daemon.Socket(app.Config.DaemonRuntime.Root)})
 			} else {
-				checks = append(checks, doctorCheck{Name: "ansible assets", Status: "ok", Detail: ansibleCfg})
+				checks = append(checks, doctorCheck{Name: "kaas daemon", Status: "info", Detail: "stopped (auto-starts on demand)", Advice: "optional: kaas daemon start (or kaas daemon install)"})
+			}
+			// Optional integrations: secretspec and ansible.
+			if _, err := exec.LookPath("secretspec"); err != nil {
+				checks = append(checks, doctorCheck{Name: "secretspec", Status: "optional", Detail: "not installed (env/dotenv fallback active)", Advice: doctorAdvice("secretspec")})
+			} else {
+				checks = append(checks, doctorCheck{Name: "secretspec", Status: "ok"})
+			}
+			if app.Config.Provisioner == "ansible" {
+				for _, tool := range []string{"ansible", "ansible-playbook", "ansible-galaxy"} {
+					if _, err := exec.LookPath(tool); err != nil {
+						checks = append(checks, doctorCheck{Name: tool, Status: "missing", Detail: err.Error(), Advice: doctorAdvice(tool)})
+					} else {
+						checks = append(checks, doctorCheck{Name: tool, Status: "ok"})
+					}
+				}
+				ansibleCfg := filepath.Join(app.Config.AnsibleDir(), "ansible.cfg")
+				if _, err := os.Stat(ansibleCfg); err != nil {
+					checks = append(checks, doctorCheck{Name: "ansible assets", Status: "missing", Detail: ansibleCfg, Advice: "run kaas init --ansible-repo <url>, or switch to provisioner: native"})
+				} else {
+					checks = append(checks, doctorCheck{Name: "ansible assets", Status: "ok", Detail: ansibleCfg})
+				}
+			} else {
+				checks = append(checks, doctorCheck{Name: "provisioner", Status: "ok", Detail: "native Go SSH (Ansible not required)"})
 			}
 			if len(args) == 1 {
 				store, err := state.Open(app.Config.State.Path)
@@ -225,11 +256,17 @@ func newDoctorCmd() *cobra.Command {
 				if err != nil {
 					return err
 				}
-				runner := newRunner(app)
-				if err := runner.Ping(cmd.Context(), *sb); err != nil {
-					checks = append(checks, doctorCheck{Name: "sandbox SSH/Ansible", Status: "failed", Detail: err.Error(), Advice: "run kaas start <name>; if it is running, inspect `kaas events <name>` and rerun kaas provision <name>"})
+				cl, err := guest.Dial(cmd.Context(), guest.EndpointFromSandbox(*sb))
+				if err != nil {
+					checks = append(checks, doctorCheck{Name: "sandbox SSH", Status: "failed", Detail: err.Error(), Advice: "run kaas start " + args[0] + "; if running, inspect `kaas events " + args[0] + "`"})
 				} else {
-					checks = append(checks, doctorCheck{Name: "sandbox SSH/Ansible", Status: "ok"})
+					pingErr := cl.Ping(cmd.Context())
+					_ = cl.Close()
+					if pingErr != nil {
+						checks = append(checks, doctorCheck{Name: "sandbox SSH", Status: "failed", Detail: pingErr.Error(), Advice: "inspect `kaas events " + args[0] + "`"})
+					} else {
+						checks = append(checks, doctorCheck{Name: "sandbox SSH", Status: "ok"})
+					}
 				}
 				svc := newLifecycleService(store, app)
 				if discrepancies, err := svc.Reconcile(cmd.Context(), args[0]); err != nil {

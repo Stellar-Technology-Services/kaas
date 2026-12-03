@@ -95,6 +95,9 @@ func newExtendCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if sb.AutoStopAt != nil {
+				_ = ensureDaemonRunning(AppFrom(cmd))
+			}
 			recordEvent(store, name, "auto_stop", "ok", "ttl="+config.FormatAutoStop(time.Duration(sb.AutoStopTTL)*time.Second))
 			if jsonlEnabled(cmd) {
 				fields := map[string]any{"sandbox": name, "auto_stop_ttl_seconds": sb.AutoStopTTL}

@@ -69,6 +69,14 @@ func TestOpenMigrateAndCRUD(t *testing.T) {
 	if err != nil || len(filtered) != 1 {
 		t.Fatalf("filter by workspace repository: %v len=%d", err, len(filtered))
 	}
+	byRepoName, err := s.ListSandboxes("kaas")
+	if err != nil || len(byRepoName) != 1 {
+		t.Fatalf("filter by repo_name: %v len=%d", err, len(byRepoName))
+	}
+	byRepoPath, err := s.ListSandboxes("/Users/me/projects/kaas")
+	if err != nil || len(byRepoPath) != 1 {
+		t.Fatalf("filter by repo_path: %v len=%d", err, len(byRepoPath))
+	}
 
 	ports, err := s.UsedPorts()
 	if err != nil || len(ports) != 1 || ports[0] != 6022 {
@@ -180,6 +188,10 @@ func TestLifecycleStateMigrationAndPortReservation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A second concurrent active claim for the same sandbox must be rejected.
+	if _, err := s.ClaimOperation("life", "stop"); !errors.Is(err, ErrOperationInProgress) {
+		t.Fatalf("expected ErrOperationInProgress for concurrent claim, got %v", err)
+	}
 	if err := s.ReservePort(6301, "life", op.ID, got.CreatedAt.Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
@@ -198,6 +210,13 @@ func TestLifecycleStateMigrationAndPortReservation(t *testing.T) {
 	}
 	if err := s.ReleasePort(6301); err != nil {
 		t.Fatal(err)
+	}
+	if err := s.UpdateOperation(op.ID, OpSucceeded, "done"); err != nil {
+		t.Fatal(err)
+	}
+	// Once finished, a new operation may be claimed for the same sandbox.
+	if _, err := s.ClaimOperation("life", "stop"); err != nil {
+		t.Fatalf("expected claim to succeed after previous finished: %v", err)
 	}
 }
 

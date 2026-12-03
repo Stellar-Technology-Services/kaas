@@ -47,8 +47,8 @@ func NewRoot() *cobra.Command {
 
 	root := &cobra.Command{
 		Use:           "kaas",
-		Short:         "KaaS — manage Colima coding sandboxes",
-		Long:          "kaas orchestrates Colima VMs and Ansible playbooks for isolated coding-agent sandboxes.",
+		Short:         "KaaS — isolated local Ubuntu sandboxes for coding agents",
+		Long:          "kaas orchestrates Ubuntu VMs (Lima or Colima), native Go SSH provisioning, delegated egress proxies, and local service routing for isolated coding-agent workspaces.",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Run: func(cmd *cobra.Command, args []string) {
@@ -92,7 +92,7 @@ func NewRoot() *cobra.Command {
 		fmt.Fprint(cmd.OutOrStdout(), cmd.UsageString())
 	})
 
-	root.PersistentFlags().StringVar(&app.Flags.ConfigPath, "config", "", "path to kaas.yaml (default: discover via ansible/ansible.cfg)")
+	root.PersistentFlags().StringVar(&app.Flags.ConfigPath, "config", "", "path to kaas.yaml (default: nearest project kaas.yaml)")
 	root.PersistentFlags().StringVar(&app.Flags.StatePath, "state", "", "path to SQLite state DB (default: ~/.kaas/state.db)")
 	root.PersistentFlags().BoolVarP(&app.Flags.Verbose, "verbose", "v", false, "verbose logging")
 	root.PersistentFlags().BoolVarP(&app.Flags.Quiet, "quiet", "q", false, "quiet logging (errors only)")
@@ -113,6 +113,8 @@ func NewRoot() *cobra.Command {
 	addGrouped(root, "host",
 		newInitCmd(),
 		newProjectCmd(),
+		newDaemonCmd(),
+		newBaseCmd(),
 		newConfigCmd(),
 		newDepsCmd(),
 		newCompletionCmd(),
@@ -140,18 +142,20 @@ func NewRoot() *cobra.Command {
 	)
 	addGrouped(root, "access",
 		newSSHCmd(),
+		newAgentCmd(),
 		newExecCmd(),
 		newPsCmd(),
 		newCPCmd(),
 		newPingCmd(),
 		newServicesCmd(),
 		newDNSCmd(),
-		newIngressCmd(),
+		newIngressCmd(), // hidden legacy plumbing
 		newUICmd(),
 	)
 	addGrouped(root, "observe",
 		newListCmd(),
 		newInspectCmd(),
+		newLogsCmd(),
 		newContractCmd(),
 		newDoctorCmd(),
 		newEventsCmd(),
@@ -174,7 +178,9 @@ func addGrouped(root *cobra.Command, groupID string, cmds ...*cobra.Command) {
 func Execute() {
 	root := NewRoot()
 	if err := root.Execute(); err != nil {
-		if root.PersistentFlags().Changed("jsonl") {
+		app := AppFrom(root)
+		useJSONL := root.PersistentFlags().Changed("jsonl") || (app != nil && app.Flags.JSONL)
+		if useJSONL {
 			emitJSONL("result", map[string]any{"command": root.CommandPath(), "status": "error", "error": err.Error()})
 		} else {
 			fmt.Fprintln(os.Stderr, "Error:", err)

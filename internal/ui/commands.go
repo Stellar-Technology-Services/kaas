@@ -1,12 +1,15 @@
 package ui
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"net"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/Stellar-Technology-Services/kaas/internal/guest"
 	"github.com/Stellar-Technology-Services/kaas/internal/state"
 )
 
@@ -28,10 +31,12 @@ type CommandDTO struct {
 var harnesses = map[string]string{
 	"pi":          "pi -p %s",
 	"omp":         "omp -p %s",
+	"claude":      "claude -p %s",
+	"codex":       "codex exec %s",
 	"prime-agent": "prime-agent -p %s",
 }
 
-var harnessOrder = []string{"pi", "omp", "prime-agent"}
+var harnessOrder = []string{"pi", "omp", "claude", "codex", "prime-agent"}
 
 func toCommandDTO(c state.Command) CommandDTO {
 	dto := CommandDTO{ID: c.ID, Command: c.Command, Cwd: c.Cwd, PID: c.PID, Status: c.Status, Running: c.Running(), StartedAt: c.StartedAt}
@@ -41,27 +46,45 @@ func toCommandDTO(c state.Command) CommandDTO {
 	return dto
 }
 
-// commandDTOs lists a sandbox's commands and, for running ones, asks the CLI
-// for a fresh status + log tail (one SSH round-trip each; keep the list short).
-// r may be nil when no refresh is wanted.
+// commandDTOs lists a sandbox's commands and, for running ones, queries the
+// guest directly over native Go SSH (one shared connection per poll, zero CLI
+// subprocess forks). r may be nil when no refresh is wanted.
 func (s *Server) commandDTOs(r *http.Request, sb state.Sandbox, refresh bool) []CommandDTO {
 	list, err := s.store.ListCommands(sb.Name, 12)
 	if err != nil {
 		return nil
 	}
+	var cl *guest.Client
+	if refresh && r != nil && sb.ObservedState == state.ObservedRunning {
+		for _, c := range list {
+			if c.Running() && c.PID > 0 {
+				cl, _ = guest.Dial(r.Context(), guest.EndpointFromSandbox(sb))
+				break
+			}
+		}
+		if cl != nil {
+			defer cl.Close()
+		}
+	}
 	out := make([]CommandDTO, 0, len(list))
 	for _, c := range list {
 		dto := toCommandDTO(c)
-		if refresh && r != nil && c.Running() && sb.ObservedState == state.ObservedRunning {
-			if recs, err := s.runKaasJSONL(r.Context(), sb.RepoPath, "exec", sb.Name, "--status", c.ID, "--tail", "20"); err == nil {
-				for _, rec := range recordsOfType(recs, "command") {
-					dto.Status = recString(rec, "status")
-					dto.Running = dto.Status == state.CmdRunning
-					if code, ok := recInt(rec, "exit_code"); ok {
-						dto.ExitCode = fmt.Sprint(code)
+		if cl != nil && c.Running() && c.PID > 0 {
+			if res, err := cl.ExecStatus(r.Context(), c.ID, c.PID, 20); err == nil {
+				now := time.Now().UTC()
+				switch res.State {
+				case "exited":
+					if c.Status != state.CmdKilled {
+						c.Status = state.CmdExited
 					}
-					dto.Tail = recStrings(rec, "tail")
+					c.ExitCode, c.EndedAt = res.ExitCode, &now
+					_ = s.store.UpdateCommand(c)
+				case "lost":
+					c.Status, c.EndedAt = state.CmdLost, &now
+					_ = s.store.UpdateCommand(c)
 				}
+				dto = toCommandDTO(c)
+				dto.Tail = res.Tail
 			}
 		}
 		out = append(out, dto)
@@ -79,7 +102,7 @@ func (s *Server) handlePartialCommands(w http.ResponseWriter, r *http.Request) {
 	s.renderPartial(w, "partial_commands", pageData{Sandbox: &dto, Commands: s.commandDTOs(r, *sb, true)})
 }
 
-// handleRunCommand detaches a shell command in the guest via `kaas exec --detach`.
+// handleRunCommand detaches a shell command in the guest directly via Go SSH.
 func (s *Server) handleRunCommand(w http.ResponseWriter, r *http.Request) {
 	sb, err := s.store.GetSandbox(r.PathValue("name"))
 	if err != nil {
@@ -131,13 +154,30 @@ func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) detachAndRedirect(w http.ResponseWriter, r *http.Request, sb state.Sandbox, cwd, command string) {
-	args := []string{"exec", sb.Name, "--detach"}
-	if cwd != "" {
-		args = append(args, "--cwd", cwd)
+	if strings.TrimSpace(cwd) == "" {
+		if sb.WorkspaceDirectory != "" {
+			cwd = sb.WorkspaceDirectory
+		} else {
+			cwd = "~"
+		}
 	}
-	args = append(args, "--", command)
-	if _, err := s.runKaasJSONL(r.Context(), sb.RepoPath, args...); err != nil {
+	cl, err := guest.Dial(r.Context(), guest.EndpointFromSandbox(sb))
+	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	defer cl.Close()
+	var b [4]byte
+	_, _ = rand.Read(b[:])
+	id := hex.EncodeToString(b[:])
+	pid, err := cl.ExecDetach(r.Context(), id, cwd, command)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	row := state.Command{ID: id, Sandbox: sb.Name, Command: command, Cwd: cwd, PID: pid, StartedAt: time.Now().UTC()}
+	if err := s.store.CreateCommand(row); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 	http.Redirect(w, r, "/sandboxes/"+sb.Name+"#commands", http.StatusSeeOther)
@@ -149,14 +189,34 @@ func (s *Server) handleKillCommand(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusNotFound)
 		return
 	}
-	if _, err := s.runKaasJSONL(r.Context(), sb.RepoPath, "exec", sb.Name, "--kill", r.PathValue("id")); err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
+	row, err := s.store.GetCommand(r.PathValue("id"))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusNotFound)
 		return
+	}
+	if row.Running() {
+		now := time.Now().UTC()
+		if sb.ObservedState == state.ObservedRunning && row.PID > 0 {
+			cl, err := guest.Dial(r.Context(), guest.EndpointFromSandbox(*sb))
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
+			}
+			defer cl.Close()
+			if err := cl.ExecKill(r.Context(), row.PID); err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
+			}
+			row.Status, row.EndedAt = state.CmdKilled, &now
+		} else {
+			row.Status, row.EndedAt = state.CmdLost, &now
+		}
+		_ = s.store.UpdateCommand(*row)
 	}
 	http.Redirect(w, r, "/sandboxes/"+sb.Name+"#commands", http.StatusSeeOther)
 }
 
-// ProcessDTO is one row of `kaas ps`.
+// ProcessDTO is one row of guest `ps`.
 type ProcessDTO struct {
 	PID      int
 	CPU      string
@@ -178,21 +238,26 @@ func (s *Server) handlePartialProcesses(w http.ResponseWriter, r *http.Request) 
 		s.renderPartial(w, "partial_processes", data)
 		return
 	}
-	recs, err := s.runKaasJSONL(r.Context(), sb.RepoPath, "ps", sb.Name)
+	cl, err := guest.Dial(r.Context(), guest.EndpointFromSandbox(*sb))
+	if err != nil {
+		data.Error = err.Error()
+		s.renderPartial(w, "partial_processes", data)
+		return
+	}
+	defer cl.Close()
+	_, rows, err := cl.Ps(r.Context())
 	if err != nil {
 		data.Error = err.Error()
 	}
-	for _, rec := range recordsOfType(recs, "processes") {
-		rows, _ := rec["rows"].([]any)
-		for _, raw := range rows {
-			row, ok := raw.(map[string]any)
-			if !ok {
-				continue
-			}
-			pid, _ := recInt(row, "pid")
-			mem, _ := recInt(row, "memory_mb")
-			data.Processes = append(data.Processes, ProcessDTO{PID: pid, CPU: recString(row, "cpu_percent"), MemoryMB: mem, User: recString(row, "user"), Elapsed: recString(row, "elapsed"), Command: recString(row, "command")})
-		}
+	for _, row := range rows {
+		data.Processes = append(data.Processes, ProcessDTO{
+			PID:      row.PID,
+			CPU:      fmt.Sprintf("%.1f", row.CPUPercent),
+			MemoryMB: row.MemoryMB,
+			User:     row.User,
+			Elapsed:  row.Elapsed,
+			Command:  row.Command,
+		})
 	}
 	s.renderPartial(w, "partial_processes", data)
 }

@@ -10,7 +10,12 @@ import (
 	"github.com/google/uuid"
 )
 
+const staleOperationTTL = 30 * time.Minute
+
 // ClaimOperation inserts a new operation claim in claimed status.
+// At most one claimed/running operation may exist per sandbox (enforced by a
+// partial unique index). Abandoned claims older than staleOperationTTL are
+// automatically failed before claiming.
 func (s *Store) ClaimOperation(sandbox, action string) (*Operation, error) {
 	if sandbox == "" {
 		return nil, fmt.Errorf("sandbox is required")
@@ -19,6 +24,14 @@ func (s *Store) ClaimOperation(sandbox, action string) (*Operation, error) {
 		return nil, fmt.Errorf("action is required")
 	}
 	now := time.Now().UTC()
+	cutoff := now.Add(-staleOperationTTL).Format(time.RFC3339Nano)
+	_, _ = s.db.Exec(`
+		UPDATE sandbox_operations SET status = ?, detail = ?, updated_at = ?
+		WHERE sandbox = ? AND status IN (?, ?) AND updated_at < ?`,
+		OpFailed, "expired stale operation claim", now.Format(time.RFC3339Nano),
+		sandbox, OpClaimed, OpRunning, cutoff,
+	)
+
 	op := &Operation{
 		ID:        uuid.NewString(),
 		Sandbox:   sandbox,
@@ -35,6 +48,9 @@ func (s *Store) ClaimOperation(sandbox, action string) (*Operation, error) {
 		op.UpdatedAt.Format(time.RFC3339Nano),
 	)
 	if err != nil {
+		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
+			return nil, fmt.Errorf("%w: %s", ErrOperationInProgress, sandbox)
+		}
 		return nil, err
 	}
 	return op, nil

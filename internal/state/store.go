@@ -18,10 +18,11 @@ import (
 var migrationFS embed.FS
 
 var (
-	ErrNotFound      = errors.New("sandbox not found")
-	ErrAlreadyExists = errors.New("sandbox already exists")
-	ErrPortInUse     = errors.New("ssh port already in use")
-	ErrPortReserved  = errors.New("ssh port reservation conflict")
+	ErrNotFound            = errors.New("sandbox not found")
+	ErrAlreadyExists       = errors.New("sandbox already exists")
+	ErrPortInUse           = errors.New("ssh port already in use")
+	ErrPortReserved        = errors.New("ssh port reservation conflict")
+	ErrOperationInProgress = errors.New("sandbox operation already in progress")
 )
 
 // Sandbox is a registered Colima coding sandbox.
@@ -252,13 +253,13 @@ func (s *Store) GetSandbox(name string) (*Sandbox, error) {
 	return sb, err
 }
 
-// ListSandboxes returns all sandboxes, optionally filtered by repo path or name.
+// ListSandboxes returns all sandboxes, optionally filtered by repo name/path or workspace repo/dir.
 func (s *Store) ListSandboxes(repoFilter string) ([]Sandbox, error) {
 	q := `SELECT ` + sandboxColumns + ` FROM sandboxes`
 	var args []any
 	if repoFilter != "" {
-		q += ` WHERE workspace_repository = ? OR workspace_directory = ?`
-		args = append(args, repoFilter, repoFilter)
+		q += ` WHERE repo_name = ? OR repo_path = ? OR workspace_repository = ? OR workspace_directory = ?`
+		args = append(args, repoFilter, repoFilter, repoFilter, repoFilter)
 	}
 	q += ` ORDER BY name`
 
@@ -336,6 +337,24 @@ func (s *Store) UsedPorts() ([]int, error) {
 		UNION
 		SELECT port FROM port_reservations WHERE expires_at > ?
 		ORDER BY port`, now)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ports []int
+	for rows.Next() {
+		var p int
+		if err := rows.Scan(&p); err != nil {
+			return nil, err
+		}
+		ports = append(ports, p)
+	}
+	return ports, rows.Err()
+}
+
+// UsedEgressPorts returns host egress proxy ports currently assigned to sandboxes.
+func (s *Store) UsedEgressPorts() ([]int, error) {
+	rows, err := s.db.Query(`SELECT egress_port FROM sandboxes WHERE egress_port IS NOT NULL AND egress_port > 0 ORDER BY egress_port`)
 	if err != nil {
 		return nil, err
 	}

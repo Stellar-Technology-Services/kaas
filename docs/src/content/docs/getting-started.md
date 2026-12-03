@@ -18,14 +18,19 @@ With `kaas` on your `PATH`, bootstrap the per-user working directory:
 kaas init
 ```
 
-`kaas init` prompts for an Ansible git repository (default
-`https://github.com/kaas-dev/ansible`) and clones it into `~/.kaas/ansible/`.
-Pass `--ansible-repo URL` to skip the prompt (non-interactive runs use the
-default when the flag is omitted). It also installs `~/.kaas/secretspec.toml`
-and `~/.kaas/kaas.yaml` (configured to use that Ansible directory). The SQLite
-registry lives at `~/.kaas/state.db`. Existing files and an existing
-`ansible/` tree are preserved, so rerunning `kaas init` is safe. After
-initialization, `kaas` uses this workspace from any current directory.
+`kaas init` installs `~/.kaas/kaas.yaml` and `~/.kaas/secretspec.toml`. By
+default KaaS uses its built-in **native Go SSH provisioner** (no Ansible or
+external git clone required). Pass `--ansible-repo URL` only if you want to opt
+into custom Ansible playbooks (`provisioner: ansible`). The SQLite registry
+lives at `~/.kaas/state.db`. Existing files are preserved, so rerunning
+`kaas init` is safe.
+
+Optionally build a golden base disk once so every future `kaas up` clones in
+seconds instead of reinstalling toolchains:
+
+```bash
+kaas base build
+```
 
 Confirm host prerequisites:
 

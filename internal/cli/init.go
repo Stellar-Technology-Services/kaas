@@ -95,20 +95,25 @@ func runInit(cmd *cobra.Command, dir, ansibleRepo string) error {
 	}
 
 	ansibleDir := filepath.Join(dir, "ansible")
-	clonedFrom, err := seedAnsibleRepo(cmd, ansibleDir, ansibleRepo)
-	if err != nil {
-		return err
+	var clonedFrom string
+	if strings.TrimSpace(ansibleRepo) != "" {
+		clonedFrom, err = seedAnsibleRepo(cmd, ansibleDir, ansibleRepo)
+		if err != nil {
+			return err
+		}
 	}
 
 	printStyled(cmd, styleSuccess, "Initialized kaas in %s\n", dir)
 	if clonedFrom != "" {
 		printMessage(cmd, "  Ansible files: %s (cloned from %s)\n", ansibleDir, clonedFrom)
-	} else {
+	} else if _, statErr := os.Stat(ansibleDir); statErr == nil {
 		printMessage(cmd, "  Ansible files: %s (preserved)\n", ansibleDir)
+	} else {
+		printMessage(cmd, "  Provisioner: native Go SSH (pass --ansible-repo <url> to enable optional Ansible playbooks)\n")
 	}
 	printMessage(cmd, "  Config: %s\n", cfg)
 	printMessage(cmd, "  State: %s\n", filepath.Join(dir, "state.db"))
-	printStyled(cmd, styleInfo, "Next: kaas deps --install && kaas up <name>\n")
+	printStyled(cmd, styleInfo, "Next: kaas doctor && kaas base build (optional) && kaas up <name>\n")
 	return nil
 }
 

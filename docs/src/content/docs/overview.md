@@ -3,18 +3,15 @@ title: Overview
 description: What kaasis, and why it exists.
 ---
 
-`kaas` (Koding Agent Appkication Sandbox) is a CLI plus a set of Ansible playbooks for running disposable [Colima](https://colima.run) Ubuntu VMs. Each sandbox gets its own isolated Linux guest pre-loaded with toolchains, API credentials, and coding agents (Pi, Oh My Pi) — without contaminating the host Mac.
+`kaas` (Koding Agent Application Sandbox) is a single-binary Go CLI for running disposable Ubuntu VMs (via direct [Lima](https://lima-vm.io) or [Colima](https://colima.run)). Each sandbox gets its own isolated Linux guest pre-loaded with toolchains, coding agents (`pi`, `omp`, `claude`, `codex`, `prime-agent`), and host-managed credentials — without contaminating your host workstation.
 
 ## What it does
 
-- **Creates and manages Colima VMs** — `kaas up <name>` allocates a free SSH port, registers the sandbox in a SQLite state database, starts the VM, and provisions toolchains.
-- **Installs toolchains and coding agents** — Go, Node, Rust, Python/uv, and the GitHub CLI, then the coding agent CLIs.
-- **Manages secrets via [SecretSpec](https://secretspec.dev/)** — use explicit guest injection for trusted workspaces or keep selected HTTP credentials in a host-owned delegated-egress proxy.
-- **Separates machine lifecycle from guest readiness** — `create` / `start` / `stop` / `fork` / `destroy` own the VM; `provision` / `agents` / `setup` / `check` own the guest; `up` is the one-shot path that runs both.
-- **Tracks desired vs observed state** — the registry stores operator intent and last reconciled provider facts; `kaas list --refresh` reports discrepancies without silently rewriting rows.
-- **Persists a secret-free sandbox contract** — resources, workspace, and egress policy are hashed and reused on resume so another directory’s `kaas.yaml` cannot silently change behavior.
-- **Publishes local HTTP services** — declare `workspace.services`, get unique host ports and optional `*.kaas.test` Host-based URLs (never `.local`).
-- **Makes readiness inspectable** — inspect desired/observed state and contract hash, diagnose with `kaas doctor`, and review lifecycle events.
+- **Creates and manages Ubuntu VMs (Lima or Colima)** — `kaas up` allocates a free SSH port, auto-infers repo/branch inside Git directories, optionally clones a golden `kaas-base` disk in seconds, and provisions toolchains over native Go SSH (Ansible is optional via `provisioner: ansible`).
+- **One unified host daemon (`kaas daemon`)** — auto-starts on demand to host multi-sandbox streaming HTTPS egress proxies, `*.kaas.test` loopback ingress + auto-reconnecting Go SSH forwards, auto-stop deadline enforcement, and the embedded local web UI.
+- **Flexible secrets & curated egress presets** — resolve host keys from env vars, dotenv, or [SecretSpec](https://secretspec.dev/); choose explicit guest injection (`kaas secrets deploy`) or delegated host-proxy injection with built-in presets (`anthropic`, `openai`, `google`, `github`, `npm`, `pypi`, `golang`, `crates`).
+- **Persists a secret-free sandbox contract** — resources, workspace, services, and expanded egress policy are hashed and treated as sole authority on resume.
+- **First-class agent & command runner** — `kaas agent`, `kaas exec --detach`, `kaas ps`, `kaas logs`, `kaas doctor`, and `--jsonl` on every command.
 
 ## Commands by stage
 

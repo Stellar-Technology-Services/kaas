@@ -34,6 +34,29 @@ adoption summary, then applies strict authority afterward.
 ## Global application configuration (`~/.kaas/kaas.yaml`)
 
 ```yaml
+# VM provider and guest provisioner (host config only; rejected in project kaas.yaml).
+# provider: auto (uses Colima if installed, else direct Lima) | lima | colima
+# provisioner: native (default Go SSH, no Ansible needed) | ansible
+provider: auto
+provisioner: native
+
+# Host secret resolution sources in ascending priority order (host config only).
+secrets:
+  sources: [env, dotenv, secretspec]
+  # env_file: ~/.kaas/secrets.env
+
+# Declarative native guest baseline (host config only; see Toolchains guide).
+provision:
+  apt: [build-essential, git, curl, ca-certificates, gnupg, pkg-config, libssl-dev, unzip, tmux, cmake, clang, nftables]
+  tools: { go: "1.24", node: "22", python: "3.13", uv: latest, rust: stable, gh: latest, ripgrep: latest, fd: latest, fzf: latest, jq: latest }
+  npm_global: [pnpm, yarn, typescript, tsx]
+  agents: [pi, omp]
+  devbox: false
+  herdr: false
+  # files: [...]
+  # systemd: [...]
+  # steps: [{ name: ..., check: ..., run: ... }]
+
 # Make JSONL the default for commands; explicit --jsonl still takes precedence.
 output:
   jsonl: false
@@ -59,6 +82,9 @@ paths:
 
 state:
   path: ~/.kaas/state.db
+
+daemon_runtime:
+  root: ~/.kaas/daemon
 
 ansible:
   playbooks:

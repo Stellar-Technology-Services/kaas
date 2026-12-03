@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -9,6 +10,8 @@ import (
 
 	"github.com/Stellar-Technology-Services/kaas/internal/ansible"
 	"github.com/Stellar-Technology-Services/kaas/internal/config"
+	"github.com/Stellar-Technology-Services/kaas/internal/guest"
+	"github.com/Stellar-Technology-Services/kaas/internal/provision"
 	"github.com/Stellar-Technology-Services/kaas/internal/sandbox/contract"
 	"github.com/Stellar-Technology-Services/kaas/internal/state"
 	"github.com/spf13/cobra"
@@ -17,15 +20,42 @@ import (
 func newUpCmd() *cobra.Command {
 	var opts upOpts
 	cmd := &cobra.Command{
-		Use:   "up <name>",
-		Short: "Create sandbox VM and provision toolchains",
-		Args:  cobra.ExactArgs(1),
+		Use:   "up [name]",
+		Short: "Create sandbox VM and prepare toolchains, credentials, and workspace",
+		Long: `Create and prepare a sandbox in one command.
+
+Inside a Git repository, [name] may be omitted: KaaS infers the sandbox name
+from the repository directory and auto-detects the origin remote and branch
+when no kaas.yaml is present.
+
+If a golden base template (kaas-base) exists and --from is not set, KaaS clones
+it automatically to skip slow toolchain/agent installation (pass --no-base to opt out).`,
+		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			name := args[0]
 			app := AppFrom(cmd)
 			if app == nil || app.Config == nil {
 				return fmt.Errorf("app not initialized")
 			}
+
+			var name string
+			if len(args) == 1 {
+				name = args[0]
+			} else {
+				cwd, _ := os.Getwd()
+				inferredName, inferredRepo, inferredBranch, ok := inferGitSandbox(cwd)
+				if !ok {
+					return fmt.Errorf("sandbox name is required outside a Git repository (usage: kaas up <name>)")
+				}
+				name = inferredName
+				if opts.Repo == "" && len(app.Config.Workspace.Sources) == 0 && inferredRepo != "" {
+					opts.Repo = inferredRepo
+					if opts.Branch == "" {
+						opts.Branch = inferredBranch
+					}
+					printStyled(cmd, styleInfo, "Inferred sandbox %s from Git repo (%s @ %s)\n", name, opts.Repo, opts.Branch)
+				}
+			}
+
 			// Ergonomics presets resolve before the contract is persisted so the
 			// sandbox records exactly what the user asked for.
 			if err := applySize(app.Config, opts.Size, &opts.createOpts); err != nil {
@@ -34,25 +64,46 @@ func newUpCmd() *cobra.Command {
 			if err := applyRepo(app.Config, opts.Repo, opts.Branch); err != nil {
 				return err
 			}
-			if err := applyTrust(app.Config, opts.Trust); err != nil {
+			var availSecrets map[string]string
+			if strings.EqualFold(strings.TrimSpace(opts.Trust), TrustUntrusted) {
+				availSecrets, _ = resolveHostSecrets(app, name, "")
+			}
+			if err := applyTrustWithSecrets(app.Config, opts.Trust, availSecrets); err != nil {
 				return err
 			}
-			if err := installGalaxyCollections(cmd.Context(), cmd, app); err != nil {
+
+			if app.Config.Provisioner == "ansible" {
+				if err := installGalaxyCollections(cmd.Context(), cmd, app); err != nil {
+					if store, openErr := state.Open(app.Config.State.Path); openErr == nil {
+						recordEvent(store, name, "dependencies", "failed", err.Error())
+						_ = store.Close()
+					}
+					return fmt.Errorf("dependencies phase: %w", err)
+				}
 				if store, openErr := state.Open(app.Config.State.Path); openErr == nil {
-					recordEvent(store, name, "dependencies", "failed", err.Error())
+					recordEvent(store, name, "dependencies", "ok", "Ansible Galaxy collections installed")
 					_ = store.Close()
 				}
-				return fmt.Errorf("dependencies phase: %w", err)
 			}
-			if store, openErr := state.Open(app.Config.State.Path); openErr == nil {
-				recordEvent(store, name, "dependencies", "ok", "Ansible Galaxy collections installed")
-				_ = store.Close()
+
+			// Auto-use golden kaas-base template if present and --from/--no-base unset.
+			fromTemplate := opts.From
+			if fromTemplate == "" && !opts.NoBase && name != BaseTemplateName {
+				if st, openErr := state.Open(app.Config.State.Path); openErr == nil {
+					if _, existsErr := st.GetSandbox(name); existsErr != nil {
+						if base, baseErr := st.GetSandbox(BaseTemplateName); baseErr == nil && base.IsTemplate() {
+							fromTemplate = BaseTemplateName
+							printStyled(cmd, styleInfo, "Using golden base template %s (pass --no-base to provision from scratch)\n", BaseTemplateName)
+						}
+					}
+					_ = st.Close()
+				}
 			}
-			if opts.From != "" {
+
+			if fromTemplate != "" {
 				// Template deploy: the cloned disk already carries toolchains and
-				// agents, so only the per-sandbox phases run (boat: "a named
-				// snapshot holds the disk; the environment holds the settings").
-				if err := deployFromTemplate(cmd.Context(), cmd, opts.From, name, opts.createOpts); err != nil {
+				// agents, so only the per-sandbox phases run.
+				if err := deployFromTemplate(cmd.Context(), cmd, fromTemplate, name, opts.createOpts); err != nil {
 					return err
 				}
 			} else {
@@ -62,18 +113,25 @@ func newUpCmd() *cobra.Command {
 				if err := runProvision(cmd, name, false); err != nil {
 					return err
 				}
-				// `up` is the complete first-boot workflow: provision the base
-				// system, install agents, then deploy the configured credentials.
-				if err := newAgentsCmd().RunE(cmd, []string{name}); err != nil {
+				if err := runAgents(cmd, name); err != nil {
 					return fmt.Errorf("install coding agents: %w", err)
 				}
 			}
-			if app.Config.Egress.Mode == "" || app.Config.Egress.Mode == "open" {
+
+			// Decide credential mode from the persisted contract (sole authority).
+			egressMode := app.Config.Egress.Mode
+			if st, openErr := state.Open(app.Config.State.Path); openErr == nil {
+				if c, getErr := contract.NewStoreRepository(st).Get(cmd.Context(), name); getErr == nil {
+					egressMode = c.Egress.Mode
+				}
+				_ = st.Close()
+			}
+			if egressMode == "" || egressMode == "open" {
 				if err := newSecretsDeployCmd().RunE(cmd, []string{name}); err != nil {
 					return fmt.Errorf("deploy secrets: %w", err)
 				}
 			} else {
-				// Delegated mode must never route resolved values through Ansible or guest files.
+				// Delegated mode must never route resolved values through guest files.
 				if err := configureEgress(cmd, name); err != nil {
 					return fmt.Errorf("configure delegated egress: %w", err)
 				}
@@ -92,6 +150,9 @@ func newUpCmd() *cobra.Command {
 			if err := armAutoStop(store, name, opts.AutoStop, app.Config.Defaults.AutoStop, cmd.Flags().Changed("auto-stop")); err != nil {
 				return err
 			}
+			if sb, err := store.GetSandbox(name); err == nil && sb.AutoStopAt != nil {
+				_ = ensureDaemonRunning(app)
+			}
 			printAutoStop(cmd, store, name)
 			return printPublishedURLs(cmd, store, app, name)
 		},
@@ -105,6 +166,7 @@ func newUpCmd() *cobra.Command {
 	cmd.Flags().StringVar(&opts.Trust, "trust", "", "credential model: trusted (deploy secrets) or untrusted (proxy_only, no guest secrets)")
 	cmd.Flags().StringVar(&opts.From, "from", "", "clone this template's disk instead of provisioning (see kaas template)")
 	cmd.Flags().StringVar(&opts.AutoStop, "auto-stop", "", "stop automatically this long after each start, e.g. 1h, 2d, or never (default: defaults.auto_stop)")
+	cmd.Flags().BoolVar(&opts.NoBase, "no-base", false, "provision from scratch even if the kaas-base template exists")
 	return cmd
 }
 
@@ -158,21 +220,17 @@ func runWorkspaceSetup(cmd *cobra.Command, name string) error {
 	if err != nil {
 		return err
 	}
-	sources := append([]config.WorkspaceSource(nil), app.Config.Workspace.Sources...)
-	// Prefer persisted contract sources when present (resume authority).
+	ws := app.Config.Workspace
+	setupScript := contract.DefaultSetupScript
+	// Prefer persisted contract workspace when present (resume authority).
 	if row, getErr := contract.NewStoreRepository(store).Get(cmd.Context(), name); getErr == nil {
 		row.Normalize()
-		if len(row.Workspace.Sources) > 0 {
-			sources = make([]config.WorkspaceSource, 0, len(row.Workspace.Sources))
-			for _, src := range row.Workspace.Sources {
-				sources = append(sources, config.WorkspaceSource{
-					Repository: src.Repository,
-					Branch:     src.Branch,
-					Directory:  src.Directory,
-				})
-			}
+		ws = contract.WorkspaceToConfig(row.Workspace)
+		if row.Workspace.Setup.Script != "" {
+			setupScript = row.Workspace.Setup.Script
 		}
 	}
+	sources := ws.Sources
 	if len(sources) == 0 {
 		recordEvent(store, name, "checkout", "skipped", "no workspace configured")
 		recordEvent(store, name, "environment", "skipped", "no workspace configured")
@@ -193,14 +251,17 @@ func runWorkspaceSetup(cmd *cobra.Command, name string) error {
 	if err := store.UpdateSandbox(*sb); err != nil {
 		return err
 	}
-	if err := ansible.Preflight(false); err != nil {
+
+	cl, err := guest.Dial(cmd.Context(), guest.EndpointFromSandbox(*sb))
+	if err != nil {
 		return err
 	}
-	runner := newRunner(app)
-	runner.ForwardAgent = app.Config.Workspace.GitAuth == "agent"
-	setupLog := attachPhaseLog(app, runner, name, "setup")
+	defer cl.Close()
+
+	stdout, stderr, setupLog := openPhaseLogWriters(app, name, "setup", commandOutput(cmd), os.Stderr)
 	defer setupLog.Close()
-	app.Log.Info("running workspace setup", "name", name, "sources", len(sources), "script", "scripts/kaas-setup", "git_auth", app.Config.Workspace.GitAuth)
+	forwardAgent := ws.GitAuth == "agent"
+	app.Log.Info("running workspace setup", "name", name, "sources", len(sources), "script", setupScript, "git_auth", ws.GitAuth)
 
 	checkedOut := 0
 	for i, src := range sources {
@@ -208,7 +269,7 @@ func runWorkspaceSetup(cmd *cobra.Command, name string) error {
 			recordEvent(store, name, "checkout", "skipped", fmt.Sprintf("sources[%d]: no repository", i))
 			continue
 		}
-		if err := checkoutWorkspaceSource(cmd, runner, *sb, src); err != nil {
+		if err := cl.Checkout(cmd.Context(), src, forwardAgent, stdout, stderr); err != nil {
 			sb.SetupStatus = "failed"
 			_ = store.UpdateSandbox(*sb)
 			recordEvent(store, name, "checkout", "failed", fmt.Sprintf("%s: %v", src.Directory, err))
@@ -222,13 +283,32 @@ func runWorkspaceSetup(cmd *cobra.Command, name string) error {
 		recordEvent(store, name, "checkout", "skipped", "no workspace.sources repository configured")
 	}
 
-	if schema := app.Config.Workspace.Varlock.Schema; schema != "" {
-		validate := app.Config.Workspace.Varlock.ValidateCommand
+	// First-class workspace environment files: auto-converge mise.toml/.tool-versions
+	// and opt-in devbox.json before Varlock validation and scripts/kaas-setup.
+	wsEnv, envErr := provision.ConvergeWorkspaceEnv(cmd.Context(), cl, primary.Directory, stdout, stderr)
+	if envErr != nil {
+		sb.SetupStatus = "failed"
+		_ = store.UpdateSandbox(*sb)
+		recordEvent(store, name, "workspace_env", "failed", envErr.Error())
+		recordEvent(store, name, "setup", "failed", "workspace environment convergence failed")
+		return fmt.Errorf("workspace environment phase: %w", envErr)
+	}
+	if wsEnv.MiseDetected {
+		recordEvent(store, name, "mise", "ok", wsEnv.MiseFile)
+		printStyled(cmd, styleSuccess, "Converged workspace %s on %s\n", wsEnv.MiseFile, name)
+	}
+	if wsEnv.DevboxDetected {
+		recordEvent(store, name, "devbox", "ok", "devbox.json")
+		printStyled(cmd, styleSuccess, "Converged workspace devbox.json on %s\n", name)
+	}
+
+	if schema := ws.Varlock.Schema; schema != "" {
+		validate := ws.Varlock.ValidateCommand
 		if validate == "" {
 			validate = "varlock load --agent --summary-stderr"
 		}
 		command := "test -f " + remotePath(schema) + " && " + validate
-		if err := runner.RunShell(cmd.Context(), *sb, "cd "+remotePath(primary.Directory)+" && "+command); err != nil {
+		if _, err := cl.Run(cmd.Context(), command, guest.RunOpts{Cwd: primary.Directory, Stdout: stdout, Stderr: stderr, Timeout: 2 * time.Minute}); err != nil {
 			sb.SetupStatus = "failed"
 			_ = store.UpdateSandbox(*sb)
 			recordEvent(store, name, "environment", "failed", err.Error())
@@ -239,15 +319,22 @@ func runWorkspaceSetup(cmd *cobra.Command, name string) error {
 	} else {
 		recordEvent(store, name, "environment", "skipped", "no workspace.varlock.schema configured")
 	}
-	setupPath := primary.Directory + "/scripts/kaas-setup"
-	if exists, err := workspaceFileExists(cmd, *sb, setupPath); err != nil {
+	setupPath := primary.Directory + "/" + setupScript
+	if exists, err := cl.FileExists(cmd.Context(), setupPath); err != nil {
 		recordEvent(store, name, "setup", "failed", err.Error())
 		return fmt.Errorf("locate standard setup script: %w", err)
 	} else if !exists {
-		recordEvent(store, name, "setup", "skipped", "scripts/kaas-setup not found")
+		recordEvent(store, name, "setup", "skipped", setupScript+" not found")
 		return nil
 	}
-	if err := runner.RunShell(cmd.Context(), *sb, "cd "+remotePath(primary.Directory)+" && ./scripts/kaas-setup"); err != nil {
+	setupRun := `for f in "$HOME"/.profile.d/*.sh; do [ -r "$f" ] && . "$f"; done; ./` + setupScript
+	if _, err := cl.Run(cmd.Context(), "bash -lc "+shellQuote(setupRun), guest.RunOpts{
+		Cwd:          primary.Directory,
+		Stdout:       stdout,
+		Stderr:       stderr,
+		ForwardAgent: forwardAgent,
+		Timeout:      20 * time.Minute,
+	}); err != nil {
 		sb.SetupStatus = "failed"
 		_ = store.UpdateSandbox(*sb)
 		recordEvent(store, name, "setup", "failed", err.Error())
@@ -255,7 +342,7 @@ func runWorkspaceSetup(cmd *cobra.Command, name string) error {
 	}
 
 	if sb.WorkspaceDirectory != "" {
-		if commit, err := workspaceCommit(cmd, *sb); err == nil {
+		if commit, err := cl.WorkspaceCommit(cmd.Context(), sb.WorkspaceDirectory); err == nil {
 			sb.WorkspaceCommit = commit
 		}
 	}
@@ -288,18 +375,10 @@ func checkoutWorkspaceSource(cmd *cobra.Command, runner *ansible.Runner, sb stat
 	return runner.RunShell(cmd.Context(), sb, checkout)
 }
 
-func shellQuote(value string) string { return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'" }
+func shellQuote(value string) string { return guest.ShellQuote(value) }
 
 // remotePath preserves the conventional ~/ prefix for expansion in the guest.
-func remotePath(value string) string {
-	if value == "~" {
-		return "$HOME"
-	}
-	if strings.HasPrefix(value, "~/") {
-		return "$HOME/" + shellQuote(value[2:])
-	}
-	return shellQuote(value)
-}
+func remotePath(value string) string { return guest.RemotePath(value) }
 
 func workspaceFileExists(cmd *cobra.Command, sb state.Sandbox, path string) (bool, error) {
 	user, host, key := sandboxSSH(sb)
@@ -312,17 +391,6 @@ func workspaceFileExists(cmd *cobra.Command, sb state.Sandbox, path string) (boo
 		return false, nil
 	}
 	return false, err
-}
-
-func workspaceCommit(cmd *cobra.Command, sb state.Sandbox) (string, error) {
-	user, host, key := sandboxSSH(sb)
-	command := "cd " + remotePath(sb.WorkspaceDirectory) + " && git rev-parse HEAD"
-	sshCmd := exec.Command("ssh", "-i", key, "-p", fmt.Sprint(sb.SSHPort), "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=accept-new", fmt.Sprintf("%s@%s", user, host), command)
-	output, err := sshCmd.Output()
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(string(output)), nil
 }
 
 func newProvisionCmd() *cobra.Command {
@@ -344,7 +412,7 @@ func newProvisionCmd() *cobra.Command {
 			return runProvision(cmd, name, check)
 		},
 	}
-	cmd.Flags().BoolVar(&check, "check", false, "dry-run (ansible --check)")
+	cmd.Flags().BoolVar(&check, "check", false, "dry-run: inspect what would change without modifying the VM")
 	return cmd
 }
 
@@ -363,28 +431,103 @@ func runProvision(cmd *cobra.Command, name string, check bool) error {
 		app.Config.RepoRoot = sb.RepoPath
 	}
 
-	app.Log.Info("provisioning sandbox", "name", name, "check", check)
-	if err := ansible.Preflight(false); err != nil {
-		return err
+	app.Log.Info("provisioning sandbox", "name", name, "check", check, "provisioner", app.Config.Provisioner)
+	if app.Config.Provisioner == "ansible" {
+		if err := ansible.Preflight(false); err != nil {
+			return err
+		}
+		runner := newRunner(app)
+		provisionLog := attachPhaseLog(app, runner, name, "provision")
+		defer provisionLog.Close()
+		err = runner.RunPlaybook(cmd.Context(), ansible.PlaybookOpts{
+			Playbook: app.Config.Ansible.Playbooks.Setup,
+			Sandbox:  *sb,
+			Check:    check,
+		})
+		if err != nil {
+			recordEvent(store, name, "provision", "failed", err.Error())
+			return err
+		}
+		if !check {
+			now := time.Now().UTC()
+			sb.LastProvisionedAt = &now
+			sb.DesiredState = state.DesiredRunning
+			sb.ObservedState = state.ObservedRunning
+			_ = store.UpdateSandbox(*sb)
+			recordEvent(store, name, "provision", "ok", "ansible")
+		}
+		printStyled(cmd, styleSuccess, "Provisioned sandbox %s\n", name)
+		return nil
 	}
-	runner := newRunner(app)
-	provisionLog := attachPhaseLog(app, runner, name, "provision")
-	defer provisionLog.Close()
-	err = runner.RunPlaybook(cmd.Context(), ansible.PlaybookOpts{
-		Playbook: app.Config.Ansible.Playbooks.Setup,
-		Sandbox:  *sb,
-		Check:    check,
+
+	// Default: built-in declarative Go Step Engine + mise (+ opt-in devbox).
+	cl, dialErr := guest.Dial(cmd.Context(), guest.EndpointFromSandbox(*sb))
+	if dialErr != nil {
+		recordEvent(store, name, "provision", "failed", dialErr.Error())
+		return dialErr
+	}
+	defer cl.Close()
+
+	stdout, stderr, pl := openPhaseLogWriters(app, name, "provision", commandOutput(cmd), os.Stderr)
+	defer pl.Close()
+
+	steps := provision.BuildToolchainPlan(app.Config.Provision)
+	sum, runErr := provision.Run(cmd.Context(), cl, steps, provision.RunOptions{
+		CheckOnly: check,
+		Stdout:    stdout,
+		Stderr:    stderr,
+		OnStep: func(res provision.StepResult) {
+			if jsonlEnabled(cmd) {
+				emitJSONL("provision_step", map[string]any{
+					"sandbox": name, "step": res.Name, "status": res.Status,
+					"detail": res.Detail, "duration_ms": res.DurationMs, "error": res.Error,
+				})
+			}
+		},
 	})
-	if err != nil {
-		recordEvent(store, name, "provision", "failed", err.Error())
-		return err
+	if !jsonlEnabled(cmd) {
+		renderProvisionSummary(cmd, sum)
 	}
+	if runErr != nil {
+		action := "provision"
+		if check {
+			action = "check"
+		}
+		recordEvent(store, name, action, "failed", runErr.Error())
+		return runErr
+	}
+	if check {
+		detail := fmt.Sprintf("ok=%d would_change=%d", sum.OK, sum.WouldChange)
+		recordEvent(store, name, "check", "ok", detail)
+		if sum.WouldChange == 0 {
+			printStyled(cmd, styleSuccess, "Check passed for %s: all %d step(s) converged\n", name, sum.OK)
+		} else {
+			printStyled(cmd, styleWarn, "Check for %s: %d ok, %d would change (run kaas provision %s to apply)\n", name, sum.OK, sum.WouldChange, name)
+		}
+		return nil
+	}
+
 	now := time.Now().UTC()
 	sb.LastProvisionedAt = &now
 	sb.DesiredState = state.DesiredRunning
 	sb.ObservedState = state.ObservedRunning
 	_ = store.UpdateSandbox(*sb)
-	recordEvent(store, name, "provision", "ok", "")
-	printStyled(cmd, styleSuccess, "Provisioned sandbox %s\n", name)
+	recordEvent(store, name, "provision", "ok", fmt.Sprintf("native ok=%d changed=%d", sum.OK, sum.Changed))
+	printStyled(cmd, styleSuccess, "Provisioned %s (%d ok, %d changed)\n", name, sum.OK, sum.Changed)
 	return nil
+}
+
+func renderProvisionSummary(cmd *cobra.Command, sum provision.Summary) {
+	rows := make([][]string, 0, len(sum.Results))
+	for _, r := range sum.Results {
+		rows = append(rows, []string{
+			r.Name,
+			strings.ToUpper(string(r.Status)),
+			r.Detail,
+			fmt.Sprintf("%dms", r.DurationMs),
+		})
+	}
+	if len(rows) > 0 {
+		writeTable(commandOutput(cmd), []string{"STEP", "STATUS", "DETAIL", "DURATION"}, rows, tableOpts{StatusCols: []int{1}})
+	}
 }

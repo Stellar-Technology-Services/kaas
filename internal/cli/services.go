@@ -1,16 +1,15 @@
 package cli
 
 import (
-	"encoding/json"
 	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"os/signal"
 	"syscall"
-	"time"
 
 	"github.com/Stellar-Technology-Services/kaas/internal/config"
+	"github.com/Stellar-Technology-Services/kaas/internal/daemon"
 	"github.com/Stellar-Technology-Services/kaas/internal/ingress"
 	"github.com/Stellar-Technology-Services/kaas/internal/ingress/dnsconfig"
 	iruntime "github.com/Stellar-Technology-Services/kaas/internal/ingress/runtime"
@@ -183,8 +182,19 @@ func newServicesStatusCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			st, callErr := iruntime.Call(app.Config.IngressRuntime.Root, iruntime.Request{Action: "status"})
-			if callErr != nil {
+			var st iruntime.Status
+			if resp, callErr := daemon.Call(app.Config.DaemonRuntime.Root, daemon.Request{Action: "ingress_status"}); callErr == nil && resp.OK {
+				st = iruntime.Status{
+					Running:   resp.IngressListen != "",
+					PID:       resp.PID,
+					Listen:    resp.IngressListen,
+					DNSListen: resp.DNSListen,
+					Domain:    resp.Domain,
+					Routes:    resp.IngressRoutes,
+				}
+			} else if legacy, lerr := iruntime.Call(app.Config.IngressRuntime.Root, iruntime.Request{Action: "status"}); lerr == nil {
+				st = legacy
+			} else if callErr != nil {
 				st.Error = callErr.Error()
 			}
 			dnsReady, dnsDetail, _ := dnsconfig.Status(app.Config.IngressRuntime.Domain)
@@ -360,53 +370,19 @@ func loadPersistedContract(store *state.Store, name string) (contract.Contract, 
 }
 
 func ensureIngress(cmd *cobra.Command, store *state.Store, app *App) error {
+	_ = cmd
 	routes, err := buildIngressRoutes(store)
 	if err != nil {
 		return err
 	}
-	root := app.Config.IngressRuntime.Root
-	if st, err := iruntime.Call(root, iruntime.Request{Action: "status"}); err == nil && st.Running {
-		_, err := iruntime.Call(root, iruntime.Request{Action: "reload", Routes: routes})
-		return err
+	if err := ensureDaemonRunning(app); err != nil {
+		return fmt.Errorf("start kaas daemon for ingress: %w", err)
 	}
-	exe, err := os.Executable()
-	if err != nil {
-		return err
-	}
-	args := []string{}
-	if app.Config.ConfigPath != "" {
-		args = append(args, "--config", app.Config.ConfigPath)
-	}
-	args = append(args, "--state", app.Config.State.Path, "ingress", "serve", "--runtime-root", root)
-	child := exec.Command(exe, args...)
-	stdin, err := child.StdinPipe()
-	if err != nil {
-		return err
-	}
-	child.Stdout, child.Stderr = openDevNull(), openDevNull()
-	if err := child.Start(); err != nil {
-		return err
-	}
-	bootstrap := iruntime.Bootstrap{
-		Listen:    app.Config.IngressRuntime.Listen,
-		DNSListen: app.Config.IngressRuntime.DNSListen,
-		Domain:    app.Config.IngressRuntime.Domain,
-		Routes:    routes,
-	}
-	if err := json.NewEncoder(stdin).Encode(bootstrap); err != nil {
-		return err
-	}
-	_ = stdin.Close()
-	go child.Wait()
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if st, err := iruntime.Call(root, iruntime.Request{Action: "status"}); err == nil && st.Running {
-			_ = cmd
-			return nil
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	return fmt.Errorf("ingress runtime failed to become ready")
+	_, err = daemon.Call(app.Config.DaemonRuntime.Root, daemon.Request{
+		Action: "ingress_reload",
+		Routes: routes,
+	})
+	return err
 }
 
 func buildIngressRoutes(store *state.Store) ([]ingress.Route, error) {
@@ -442,7 +418,7 @@ func buildIngressRoutes(store *state.Store) ([]ingress.Route, error) {
 }
 
 func newIngressCmd() *cobra.Command {
-	cmd := &cobra.Command{Use: "ingress", Short: "Manage host HTTP ingress and local DNS runtime"}
+	cmd := &cobra.Command{Use: "ingress", Short: "Manage host HTTP ingress and local DNS runtime (superseded by kaas daemon)", Hidden: true}
 	cmd.AddCommand(newIngressServeCmd())
 	return cmd
 }
@@ -553,12 +529,17 @@ func reloadIngressBestEffort(store *state.Store, app *App) {
 	if err != nil {
 		return
 	}
+	if daemon.Running(app.Config.DaemonRuntime.Root) {
+		_, _ = daemon.Call(app.Config.DaemonRuntime.Root, daemon.Request{Action: "ingress_reload", Routes: routes})
+		return
+	}
 	if iruntime.Running(app.Config.IngressRuntime.Root) {
 		_, _ = iruntime.Call(app.Config.IngressRuntime.Root, iruntime.Request{Action: "reload", Routes: routes})
 	}
 }
 
-// stopIngressIfIdle stops the daemon when no services remain.
+// stopIngressIfIdle clears routes (keeping the unified daemon alive for UI/auto-stop)
+// and stops any legacy standalone ingress daemon when no services remain.
 func stopIngressIfIdle(store *state.Store, app *App) {
 	if app == nil || app.Config == nil {
 		return

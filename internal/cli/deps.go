@@ -179,43 +179,43 @@ func hostDependencies(goos string) []hostDep {
 	switch goos {
 	case "darwin":
 		return []hostDep{
-			{Name: "ansible", Role: "Guest provisioning", Required: true, Check: "ansible", BrewPackages: []string{"ansible"}},
-			{Name: "colima", Role: "Ubuntu VM runtime", Required: true, Check: "colima", BrewPackages: []string{"colima"}},
-			{Name: "lima", Role: "VM backend for Colima (limactl)", Required: true, Check: "limactl", BrewPackages: []string{"lima"}},
-			{Name: "secretspec", Role: "Host secret provider client", Required: true, Check: "secretspec", BrewPackages: []string{"secretspec"}},
-			{Name: "herdr", Role: "Coding-agent multiplexer", Required: false, Check: "herdr", BrewPackages: []string{"herdr"}},
+			{Name: "lima", Role: "Ubuntu VM runtime (limactl; direct Lima or Colima backend)", Required: true, Check: "limactl", BrewPackages: []string{"lima"}},
+			{Name: "colima", Role: "Optional Colima VM wrapper (provider: colima)", Required: false, Check: "colima", BrewPackages: []string{"colima"}},
+			{Name: "secretspec", Role: "Optional OS-keyring secret store (env/dotenv work without it)", Required: false, Check: "secretspec", BrewPackages: []string{"secretspec"}},
+			{Name: "ansible", Role: "Optional playbook provisioner (provisioner: ansible)", Required: false, Check: "ansible", BrewPackages: []string{"ansible"}},
+			{Name: "herdr", Role: "Optional coding-agent multiplexer", Required: false, Check: "herdr", BrewPackages: []string{"herdr"}},
 		}
 	case "linux":
 		return []hostDep{
 			{
-				Name: "kvm", Role: "Hardware virtualization for Colima/QEMU", Required: true, Check: "",
+				Name: "kvm", Role: "Hardware virtualization for Lima/QEMU", Required: true, Check: "",
 				AptPackages: []string{"qemu-kvm", "qemu-system", "cpu-checker", "libvirt-clients", "libvirt-daemon-system"},
-			},
-			{
-				Name: "ansible", Role: "Guest provisioning", Required: true, Check: "ansible",
-				AptPackages: []string{"ansible"},
 			},
 			{
 				Name: "curl", Role: "Download release binaries and installers", Required: true, Check: "curl",
 				AptPackages: []string{"curl", "ca-certificates", "jq"},
 			},
 			{
-				Name: "lima", Role: "VM backend for Colima (limactl)", Required: true, Check: "limactl",
+				Name: "lima", Role: "Ubuntu VM runtime (limactl)", Required: true, Check: "limactl",
 				Installer: "linux-lima",
 				Manual:    "install Lima from GitHub releases (see Install on Linux)",
 			},
 			{
-				Name: "colima", Role: "Ubuntu VM runtime", Required: true, Check: "colima",
+				Name: "colima", Role: "Optional Colima VM wrapper (provider: colima)", Required: false, Check: "colima",
 				Installer: "linux-colima",
 				Manual:    "install Colima from GitHub releases (see Install on Linux)",
 			},
 			{
-				Name: "secretspec", Role: "Host secret provider client", Required: true, Check: "secretspec",
+				Name: "secretspec", Role: "Optional OS-keyring secret store (env/dotenv work without it)", Required: false, Check: "secretspec",
 				Installer: "secretspec",
 				Manual:    "curl -sSL https://install.secretspec.dev | sh",
 			},
 			{
-				Name: "herdr", Role: "Coding-agent multiplexer", Required: false, Check: "herdr",
+				Name: "ansible", Role: "Optional playbook provisioner (provisioner: ansible)", Required: false, Check: "ansible",
+				AptPackages: []string{"ansible"},
+			},
+			{
+				Name: "herdr", Role: "Optional coding-agent multiplexer", Required: false, Check: "herdr",
 				Installer: "herdr",
 				Manual:    "curl -fsSL https://herdr.dev/install.sh | sh",
 			},
