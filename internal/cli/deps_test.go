@@ -14,9 +14,6 @@ func TestHostDependenciesDarwin(t *testing.T) {
 	byName := map[string]hostDep{}
 	for _, d := range deps {
 		byName[d.Name] = d
-		if !d.Required && d.Name != "herdr" {
-			t.Fatalf("unexpected optional dep %q", d.Name)
-		}
 		if len(d.BrewPackages) == 0 {
 			t.Fatalf("%s: expected brew packages", d.Name)
 		}
@@ -24,13 +21,17 @@ func TestHostDependenciesDarwin(t *testing.T) {
 			t.Fatalf("%s should be auto-installable on darwin", d.Name)
 		}
 	}
-	for _, name := range []string{"ansible", "colima", "lima", "secretspec"} {
-		if _, ok := byName[name]; !ok {
-			t.Fatalf("missing required dep %s", name)
-		}
+	if !byName["lima"].Required {
+		t.Fatal("lima must be required on darwin")
 	}
-	if _, ok := byName["herdr"]; !ok {
-		t.Fatal("missing optional herdr")
+	for _, name := range []string{"colima", "ansible", "secretspec", "herdr"} {
+		d, ok := byName[name]
+		if !ok {
+			t.Fatalf("missing optional dep %s", name)
+		}
+		if d.Required {
+			t.Fatalf("%s should be optional on darwin", name)
+		}
 	}
 }
 

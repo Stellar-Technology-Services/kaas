@@ -25,9 +25,13 @@ const (
 
 // Config is the merged runtime configuration for kaas.
 type Config struct {
+	Provider       string         `koanf:"provider" yaml:"provider"`       // auto (default), colima, or lima
+	Provisioner    string         `koanf:"provisioner" yaml:"provisioner"` // native (default) or ansible
 	Defaults       Defaults       `koanf:"defaults" yaml:"defaults"`
+	Provision      Provision      `koanf:"provision" yaml:"provision"`
 	Paths          Paths          `koanf:"paths" yaml:"paths"`
 	State          State          `koanf:"state" yaml:"state"`
+	Secrets        SecretsConfig  `koanf:"secrets" yaml:"secrets"`
 	Ansible        Ansible        `koanf:"ansible" yaml:"ansible"`
 	Output         Output         `koanf:"output" yaml:"output"`
 	Workspace      Workspace      `koanf:"workspace" yaml:"workspace"`
@@ -35,12 +39,63 @@ type Config struct {
 	EgressRuntime  EgressRuntime  `koanf:"egress_runtime" yaml:"egress_runtime"`
 	IngressRuntime IngressRuntime `koanf:"ingress_runtime" yaml:"ingress_runtime"`
 	UIRuntime      UIRuntime      `koanf:"ui_runtime" yaml:"ui_runtime"`
+	DaemonRuntime  DaemonRuntime  `koanf:"daemon_runtime" yaml:"daemon_runtime"`
 
 	// Resolved at load time (not from YAML).
 	RepoRoot   string `koanf:"-" yaml:"-"` // project root, if a project config is active
-	GlobalRoot string `koanf:"-" yaml:"-"` // ~/.kaas; owns canonical Ansible assets
+	GlobalRoot string `koanf:"-" yaml:"-"` // ~/.kaas; owns canonical user assets
 	ConfigPath string `koanf:"-" yaml:"-"` // project config path, if any
 	UserConfig string `koanf:"-" yaml:"-"`
+}
+
+// Provision is the declarative native guest baseline (replaces Ansible setup.yml
+// + group_vars/all.yml). Host-owned in ~/.kaas/kaas.yaml; rejected in project config.
+type Provision struct {
+	Apt       []string           `koanf:"apt" yaml:"apt"`
+	Tools     map[string]string  `koanf:"tools" yaml:"tools"` // managed via mise (~/.config/mise/config.toml)
+	NPMGlobal []string           `koanf:"npm_global" yaml:"npm_global"`
+	Agents    []string           `koanf:"agents" yaml:"agents"`
+	Devbox    bool               `koanf:"devbox" yaml:"devbox"` // opt-in Nix + Devbox inside the guest
+	Herdr     bool               `koanf:"herdr" yaml:"herdr"`
+	Files     []ProvisionFile    `koanf:"files" yaml:"files"`
+	Systemd   []ProvisionSystemd `koanf:"systemd" yaml:"systemd"`
+	Steps     []ProvisionStep    `koanf:"steps" yaml:"steps"`
+}
+
+// ProvisionFile declares an idempotently managed guest file (checked via SHA-256 + mode).
+type ProvisionFile struct {
+	Path    string `koanf:"path" yaml:"path"`
+	Content string `koanf:"content" yaml:"content"`
+	Mode    string `koanf:"mode" yaml:"mode"` // octal, default "0644"
+	Sudo    bool   `koanf:"sudo" yaml:"sudo"`
+}
+
+// ProvisionSystemd declares an idempotently managed systemd service unit on the guest.
+type ProvisionSystemd struct {
+	Name    string `koanf:"name" yaml:"name"`
+	Content string `koanf:"content" yaml:"content"`
+	Enabled bool   `koanf:"enabled" yaml:"enabled"`
+}
+
+// ProvisionStep is an idempotent custom shell step (like Ansible shell + creates/changed_when).
+type ProvisionStep struct {
+	Name  string `koanf:"name" yaml:"name"`
+	Check string `koanf:"check" yaml:"check"` // exit 0 means already converged (skip Run)
+	Run   string `koanf:"run" yaml:"run"`
+	Sudo  bool   `koanf:"sudo" yaml:"sudo"`
+}
+
+// DaemonRuntime is host-owned unified daemon configuration (socket/pid/log dir).
+// Allowed only in user config, never in project kaas.yaml.
+type DaemonRuntime struct {
+	Root string `koanf:"root" yaml:"root"`
+}
+
+// SecretsConfig controls host-side secret resolution sources. Allowed only in
+// user config, never in project kaas.yaml.
+type SecretsConfig struct {
+	Sources []string `koanf:"sources" yaml:"sources"` // env, dotenv, secretspec (default: all three)
+	EnvFile string   `koanf:"env_file" yaml:"env_file"`
 }
 
 // Output controls CLI output defaults. Command-line flags take precedence.
@@ -81,6 +136,7 @@ type Egress struct {
 	SchemaVersion int          `koanf:"schema_version" yaml:"schema_version"`
 	Mode          string       `koanf:"mode" yaml:"mode"`
 	Default       string       `koanf:"default" yaml:"default"`
+	Presets       []string     `koanf:"presets" yaml:"presets"`
 	Rules         []EgressRule `koanf:"rules" yaml:"rules"`
 }
 
@@ -220,6 +276,8 @@ func BuiltIn() Config {
 	home, _ := os.UserHomeDir()
 	statePath := filepath.Join(home, ".kaas", "state.db")
 	return Config{
+		Provider:    "auto",
+		Provisioner: "native",
 		Defaults: Defaults{
 			CPUs:        4,
 			MemoryGiB:   8,
@@ -231,12 +289,37 @@ func BuiltIn() Config {
 				"large": {CPUs: 8, MemoryGiB: 16, DiskGiB: 128},
 			},
 		},
+		Provision: Provision{
+			Apt: []string{
+				"build-essential", "git", "curl", "ca-certificates", "gnupg",
+				"pkg-config", "libssl-dev", "unzip", "tmux", "cmake", "clang", "nftables",
+			},
+			Tools: map[string]string{
+				"go":      "1.24",
+				"node":    "22",
+				"python":  "3.13",
+				"uv":      "latest",
+				"rust":    "stable",
+				"gh":      "latest",
+				"ripgrep": "latest",
+				"fd":      "latest",
+				"fzf":     "latest",
+				"jq":      "latest",
+			},
+			NPMGlobal: []string{"pnpm", "yarn", "typescript", "tsx"},
+			Agents:    []string{"pi", "omp"},
+			Devbox:    false,
+			Herdr:     false,
+		},
 		Paths: Paths{
 			AnsibleDir: "ansible",
 			SSHKey:     "~/.colima/_lima/_config/user",
 			LogsDir:    filepath.Join(home, ".kaas", "logs"),
 		},
-		State:         State{Path: statePath},
+		State: State{Path: statePath},
+		Secrets: SecretsConfig{
+			Sources: []string{"env", "dotenv", "secretspec"},
+		},
 		Output:        Output{JSONL: false},
 		EgressRuntime: EgressRuntime{Root: filepath.Join(home, ".kaas", "egress"), ListenHost: "0.0.0.0", GuestHost: "host.lima.internal", PortBase: 18080},
 		IngressRuntime: IngressRuntime{
@@ -249,6 +332,9 @@ func BuiltIn() Config {
 		UIRuntime: UIRuntime{
 			Root:   filepath.Join(home, ".kaas", "ui"),
 			Listen: "127.0.0.1:18181",
+		},
+		DaemonRuntime: DaemonRuntime{
+			Root: filepath.Join(home, ".kaas", "daemon"),
 		},
 		Ansible: Ansible{
 			Playbooks: Playbooks{
@@ -335,9 +421,11 @@ func Load(opts LoadOptions) (*Config, error) {
 	cfg.State.Path = expandHome(cfg.State.Path)
 	cfg.Paths.SSHKey = expandHome(cfg.Paths.SSHKey)
 	cfg.Paths.LogsDir = expandHome(cfg.Paths.LogsDir)
+	cfg.Secrets.EnvFile = expandHome(cfg.Secrets.EnvFile)
 	cfg.EgressRuntime.Root = expandHome(cfg.EgressRuntime.Root)
 	cfg.IngressRuntime.Root = expandHome(cfg.IngressRuntime.Root)
 	cfg.UIRuntime.Root = expandHome(cfg.UIRuntime.Root)
+	cfg.DaemonRuntime.Root = expandHome(cfg.DaemonRuntime.Root)
 	// Relative state paths are resolved against the user-global workspace so a
 	// mis-set `state.path: state.db` never creates a DB in the caller's CWD.
 	if cfg.State.Path != "" && !filepath.IsAbs(cfg.State.Path) && cfg.GlobalRoot != "" {
@@ -351,6 +439,22 @@ func Load(opts LoadOptions) (*Config, error) {
 }
 
 func (c *Config) Validate() error {
+	if c.Provider == "" {
+		c.Provider = "auto"
+	}
+	switch c.Provider {
+	case "auto", "colima", "lima":
+	default:
+		return fmt.Errorf("provider must be auto, colima, or lima (got %q)", c.Provider)
+	}
+	if c.Provisioner == "" {
+		c.Provisioner = "native"
+	}
+	switch c.Provisioner {
+	case "native", "ansible":
+	default:
+		return fmt.Errorf("provisioner must be native or ansible (got %q)", c.Provisioner)
+	}
 	if c.Defaults.SSHPortBase < 1 || c.Defaults.SSHPortBase > 65535 {
 		return fmt.Errorf("defaults.ssh_port_base must be a valid TCP port")
 	}
@@ -393,6 +497,35 @@ func (c *Config) Validate() error {
 	}
 	if err := c.Egress.Validate(); err != nil {
 		return err
+	}
+	if err := c.Provision.Validate(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// Validate checks declarative provision steps, files, and systemd units.
+func (p Provision) Validate() error {
+	for i, f := range p.Files {
+		if strings.TrimSpace(f.Path) == "" {
+			return fmt.Errorf("provision.files[%d]: path is required", i)
+		}
+	}
+	for i, u := range p.Systemd {
+		if strings.TrimSpace(u.Name) == "" {
+			return fmt.Errorf("provision.systemd[%d]: name is required", i)
+		}
+		if strings.TrimSpace(u.Content) == "" {
+			return fmt.Errorf("provision.systemd[%d]: content is required", i)
+		}
+	}
+	for i, s := range p.Steps {
+		if strings.TrimSpace(s.Name) == "" {
+			return fmt.Errorf("provision.steps[%d]: name is required", i)
+		}
+		if strings.TrimSpace(s.Run) == "" {
+			return fmt.Errorf("provision.steps[%d]: run is required", i)
+		}
 	}
 	return nil
 }
@@ -517,7 +650,7 @@ var headerNameRE = regexp.MustCompile(`^[!#$%&'*+.^_` + "`" + `|~0-9A-Za-z-]+$`)
 
 // Validate enforces a deliberately small, reviewable first policy language.
 func (e Egress) Validate() error {
-	if e.SchemaVersion == 0 && e.Mode == "" && e.Default == "" && len(e.Rules) == 0 {
+	if e.SchemaVersion == 0 && e.Mode == "" && e.Default == "" && len(e.Rules) == 0 && len(e.Presets) == 0 {
 		return nil // egress is opt-in
 	}
 	if e.SchemaVersion != 1 {

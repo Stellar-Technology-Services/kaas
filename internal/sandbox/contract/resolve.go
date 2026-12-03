@@ -36,20 +36,8 @@ type Input struct {
 // Resolved is the outcome of Resolve.
 type Resolved struct {
 	Contract Contract
-	Plan     ExecutionPlan
 	Changes  []ContractChange
 	Adopted  bool
-}
-
-// ExecutionPlan describes adapter work implied by the contract.
-type ExecutionPlan struct {
-	ApplyResources    bool
-	Provision         bool
-	DeploySecrets     bool
-	ConfigureEgress   bool
-	CheckoutWorkspace bool
-	ValidateVarlock   bool
-	RunSetup          bool
 }
 
 // ContractChange is a human-readable field delta between two contracts.
@@ -90,7 +78,6 @@ func (Resolver) Resolve(_ context.Context, in Input) (Resolved, error) {
 		changes := Compare(&persisted, &stack)
 		return Resolved{
 			Contract: persisted,
-			Plan:     planFor(persisted),
 			Changes:  changes,
 			Adopted:  false,
 		}, nil
@@ -103,7 +90,6 @@ func (Resolver) Resolve(_ context.Context, in Input) (Resolved, error) {
 	}
 	return Resolved{
 		Contract: stack,
-		Plan:     planFor(stack),
 		Changes:  changes,
 		Adopted:  true,
 	}, nil
@@ -237,18 +223,6 @@ func mergeEgress(base, over EgressContract) EgressContract {
 		return base
 	}
 	return out
-}
-
-func planFor(c Contract) ExecutionPlan {
-	return ExecutionPlan{
-		ApplyResources:    c.Resources.CPUs > 0,
-		Provision:         true,
-		DeploySecrets:     c.Secrets.Mode == SecretModeOpen && len(c.Secrets.Keys) > 0,
-		ConfigureEgress:   c.Egress.Mode != "" && c.Egress.Mode != "open",
-		CheckoutWorkspace: len(c.Workspace.Sources) > 0,
-		ValidateVarlock:   c.Workspace.Varlock.Schema != "",
-		RunSetup:          c.Workspace.Setup.Script != "",
-	}
 }
 
 // Compare returns field-level changes from persisted to resolved.

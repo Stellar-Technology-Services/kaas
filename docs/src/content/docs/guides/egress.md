@@ -58,23 +58,24 @@ Give each credential the narrowest mechanism compatible with its real use.
 
 ## Configure delegated egress
 
-Declare only key names and destinations in the project-owned `kaas.yaml`:
+Declare presets and/or explicit destination rules (key names only, never values) in the project-owned `kaas.yaml`:
 
 ```yaml
 egress:
   schema_version: 1
   mode: proxy_only
   default: deny
+  # Composable built-in presets (run `kaas egress presets` for the full list):
+  presets: [anthropic, openai, github, npm, pypi, golang, crates]
   rules:
-    # Reachable, but no credential is attached.
-    - host: github.com
-
-    # Reachable and receives GITHUB_TOKEN as a bearer credential.
-    - host: api.github.com
+    # Optional extra host or override (explicit rules win over presets):
+    - host: api.example.com
       inject_secret:
-        key: GITHUB_TOKEN
+        key: EXAMPLE_TOKEN
         type: bearer
 ```
+
+For quick ad-hoc sandboxes, `kaas up my-app --trust untrusted` automatically enables package registries, GitHub, and whichever LLM provider keys exist on your host. The proxy streams HTTP and HTTPS responses chunk-by-chunk (so SSE LLM streams and large downloads never stall) and caches leaf TLS certificates per host inside the unified `kaas daemon`.
 
 Store values normally with SecretSpec:
 

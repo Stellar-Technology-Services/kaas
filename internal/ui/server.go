@@ -15,13 +15,14 @@ import (
 
 // Options configures the local dashboard server.
 type Options struct {
-	Listen         string
-	StatePath      string
-	Root           string // ~/.kaas/ui for pid/log when managed as daemon
-	LogsDir        string // paths.logs_dir: per-sandbox phase logs
-	IngressRuntime config.IngressRuntime
-	Defaults       config.Defaults // size presets / auto-stop default for the create form
-	Executable     string          // path to kaas binary for background jobs
+	Listen          string
+	StatePath       string
+	Root            string // ~/.kaas/ui for pid/log when managed as daemon
+	LogsDir         string // paths.logs_dir: per-sandbox phase logs
+	IngressRuntime  config.IngressRuntime
+	Defaults        config.Defaults // size presets / auto-stop default for the create form
+	Executable      string          // path to kaas binary for background jobs
+	DisableAutoStop bool            // true when embedded inside unified kaas daemon
 }
 
 // Server is the localhost management UI.
@@ -63,7 +64,9 @@ func ListenAndServe(ctx context.Context, opts Options) error {
 	}
 	errCh := make(chan error, 1)
 	go func() { errCh <- httpServer.Serve(ln) }()
-	go s.autoStopLoop(ctx)
+	if !opts.DisableAutoStop {
+		go s.autoStopLoop(ctx)
+	}
 
 	select {
 	case <-ctx.Done():

@@ -4,29 +4,26 @@
 
 **Persistent local Linux workspaces for coding agents.**
 
-CLI and Ansible playbooks for disposable [Colima](https://colima.run) Ubuntu VMs — toolchains, explicitly trusted guest secrets, and coding agents in an isolated guest.
+Single-binary Go CLI for disposable Ubuntu VMs ([Lima](https://lima-vm.io) directly or [Colima](https://colima.run)) — native Go SSH provisioning, golden copy-on-write base templates, host-side streaming delegated-egress proxy, and a unified local daemon.
 
 Docs: [https://stellar-technology-services.github.io/kaas/](https://stellar-technology-services.github.io/kaas/) (published from `docs/` on each `v*` tag).
 
 ## Install KaaS
 
-KaaS runs on **macOS** and **Linux** hosts. Guests are always Ubuntu Colima VMs.
+KaaS runs on **macOS** and **Linux** hosts. Guests are always Ubuntu VMs (via direct Lima `limactl` or Colima).
 Full guides: [macOS](https://stellar-technology-services.github.io/kaas/guides/install-macos/) · [Linux](https://stellar-technology-services.github.io/kaas/guides/install-linux/).
 
 ### macOS (quick)
 
 ```bash
 brew tap Stellar-Technology-Services/tools
-brew install kaas
-brew install ansible colima lima secretspec herdr
-colima start && colima stop          # creates ~/.colima/_lima/_config/user
+brew install kaas lima               # minimal: Lima only! (Colima, SecretSpec, Ansible, Herdr are optional)
 kaas init
 kaas doctor
+kaas base build                      # optional once: golden disk so every `kaas up` clones in seconds
 ```
 
-Or install a Darwin release binary (`arm64` / `amd64`) from
-[GitHub Releases](https://github.com/Stellar-Technology-Services/kaas/releases),
-then install the same Homebrew dependencies and run `kaas init`.
+Want OS-keyring secrets or custom Ansible playbooks? Install `secretspec` / `ansible` / `colima` / `herdr` optionally (`kaas deps --install --optional`).
 
 ### Linux (quick)
 
@@ -114,16 +111,15 @@ project resource/workspace contract and bootstrap script, then commit both.
 ### 2. Create a sandbox
 
 ```bash
-kaas up my-app                 # VM, tools, agents, credential mode, setup
+kaas up                        # inside any Git repo: infers name, origin remote & branch!
+kaas up my-app                 # VM, toolchains, agents, credential mode, setup
 kaas up scratch --size small   # preset from defaults.sizes; no kaas.yaml needed
 kaas up web --repo git@github.com:acme/web.git --trust untrusted
 ```
 
-`kaas up` installs required Ansible Galaxy collections. In `open` mode it uses
-the traditional optional guest-secret phase; in delegated modes it starts the
-host proxy and installs only public/non-secret guest configuration.
-`--trust untrusted` forces `proxy_only` delegated egress so the guest never
-holds a credential value. Prefer a browser? `kaas ui start` and use **New sandbox**.
+If you ran `kaas base build`, `kaas up` clones `kaas-base` automatically via copy-on-write and skips base toolchain/agent installation (pass `--no-base` to provision from scratch).
+`--trust untrusted` enables `proxy_only` delegated egress with smart presets (package registries + GitHub + whichever LLM provider keys exist on your host), so the guest never holds a credential value and streaming LLM APIs work out of the box.
+Prefer a browser? `kaas daemon start` (or `kaas ui start`) and open **New sandbox**.
 
 KaaS provisions the Ubuntu release supplied by Colima. Create a fresh sandbox
 to adopt a newer guest baseline instead of upgrading an existing guest in place.
@@ -141,10 +137,11 @@ kaas secrets deploy my-app
 ### 4. Use it
 
 ```bash
-kaas pubkey my-app             # SSH public key for GitHub
+kaas pubkey my-app             # SSH public key for GitHub (native Go SSH)
 kaas ssh my-app
-kaas exec my-app --detach -- npm run build    # background command; --status/--attach/--kill by id
-kaas exec my-app --detach -- pi -p 'Add tests for the billing module'
+kaas agent my-app -- "Add tests for the billing module"   # pi / omp / claude / codex / prime-agent
+kaas exec my-app --detach -- npm run build                # background command; --status/--attach/--kill
+kaas logs my-app setup                                    # tail phase logs
 kaas list
 ```
 
@@ -274,22 +271,24 @@ available. Paths stay flat (`kaas create`, not `kaas vm create`).
 
 | Command | Description |
 |---|---|
-| `kaas init` | Initialize `~/.kaas`: clone Ansible from git (default `https://github.com/kaas-dev/ansible`), install config and SecretSpec; `--dir`, `--ansible-repo` |
+| `kaas init` | Initialize `~/.kaas` config and SecretSpec manifest; pass `--ansible-repo <url>` only if opting into Ansible playbooks |
 | `kaas project init` | Scaffold a Git project workspace contract |
+| `kaas daemon start\|stop\|status\|serve\|install\|uninstall` | Unified host daemon owning multi-sandbox egress proxies, `*.kaas.test` ingress + Go SSH forwards, auto-stop enforcer, and embedded web UI (auto-starts on demand) |
+| `kaas base build\|status\|rm` | Build and manage the default golden `kaas-base` template auto-cloned by `kaas up` |
 | `kaas config show` | Print resolved configuration and its sources |
-| `kaas deps` | Show host dependencies for this OS; `--install` installs missing ones |
-| `kaas deps galaxy` | Manually refresh Ansible Galaxy collections (`kaas up` installs them automatically) |
+| `kaas deps` | Show host dependencies for this OS (`lima` required; `colima`, `secretspec`, `ansible`, `herdr` optional); `--install` installs missing ones |
+| `kaas deps galaxy` | Refresh Ansible Galaxy collections (only needed with `provisioner: ansible`) |
 | `kaas completion …` | Shell completion |
 
 ### Machine lifecycle
 
 | Command | Description |
 |---|---|
-| `kaas up <name>` | Install dependencies, create VM, provision toolchains, agents, optional secrets, and workspace setup; `--size`, `--repo/--branch`, `--trust`, `--from <template>`, `--auto-stop` |
-| `kaas create <name>` | Create / start Colima VM; `--size`, `--cpus/--memory/--disk`, `--from`, `--auto-stop` |
-| `kaas start [name]` | Start a stopped sandbox with its existing disk and registry entry; re-arms auto-stop |
+| `kaas up [name]` | Create/clone VM (auto-infers name/repo inside Git repos, auto-clones `kaas-base`), provision, configure secrets/egress, checkout, setup; `--size`, `--repo/--branch`, `--trust`, `--from`, `--no-base`, `--auto-stop` |
+| `kaas create <name>` | Create / start sandbox VM; `--size`, `--cpus/--memory/--disk`, `--from`, `--auto-stop` |
+| `kaas start [name]` | Start a stopped sandbox with its existing disk and persisted contract; restores egress/services and re-arms auto-stop |
 | `kaas stop [name]` | Run `scripts/kaas-prestop` if present, then stop the VM while preserving its disk and registry entry |
-| `kaas extend [name] --for <dur>` / `--never` | Set the auto-stop deadline to now + duration, or disable it |
+| `kaas extend [name] --for <dur>` / `--never` | Set the auto-stop deadline to now + duration, or disable it (auto-starts `kaas daemon`) |
 | `kaas fork <sandbox-id> <new-name>` | Clone an existing sandbox VM under a new name |
 | `kaas template save <sandbox> <template>` / `list` / `rm` | Save a stopped golden disk for `--from` deploys; list or remove templates |
 | `kaas destroy [name]` | Confirm, then delete the VM and registry row; retains registry on provider failure unless `--force` |
@@ -298,10 +297,10 @@ available. Paths stay flat (`kaas create`, not `kaas vm create`).
 
 | Command | Description |
 |---|---|
-| `kaas provision [name]` | Install packages and language toolchains |
-| `kaas agents [name]` | Install coding agents |
-| `kaas setup [name]` | Run configured project checkout and bootstrap commands/playbook |
-| `kaas check [name]` | Dry-run provision (`ansible --check`) |
+| `kaas provision [name]` | Converge declarative `provision:` baseline (`apt`, `mise` tools, `npm_global`, opt-in `devbox`, `files`, `systemd`, custom `steps`) over Go SSH; prints `OK`/`CHANGED` step recap (`--check` for dry-run) |
+| `kaas agents [name]` | Install coding agents (`pi`, `omp`, `claude`, `codex`, `prime-agent`) idempotently |
+| `kaas setup [name]` | Run workspace checkout, automatic `mise.toml` / opt-in `devbox.json` convergence, Varlock validation, and `scripts/kaas-setup` over Go SSH |
+| `kaas check [name]` | Dry-run provision: inspects every step (`OK` vs `WOULD CHANGE`) without mutating the VM |
 
 ### Secrets and egress
 
@@ -309,40 +308,42 @@ available. Paths stay flat (`kaas create`, not `kaas vm create`).
 |---|---|
 | `kaas secrets init` | Verify `secretspec.toml` and print setup hints |
 | `kaas secrets set KEY` | Store a secret (`--sandbox` = profile) |
-| `kaas secrets deploy [name]` | Resolve SecretSpec and sync onto the VM |
+| `kaas secrets deploy [name]` | Resolve host secrets (env / dotenv / SecretSpec) and stream onto the VM over SSH stdin |
 | `kaas secrets check` | `secretspec check` for a profile |
-| `kaas egress plan` | Print the versioned project egress policy without resolving or printing credentials |
-| `kaas egress configure [name]` | Start the host proxy, install its public CA/proxy environment, and enforce configured topology |
+| `kaas egress presets` | List built-in egress presets (`anthropic`, `openai`, `google`, `openrouter`, `deepseek`, `github`, `npm`, `pypi`, `golang`, `crates`) |
+| `kaas egress plan` | Print the effective redacted egress policy (with presets expanded) |
+| `kaas egress configure [name]` | Start/reload the sandbox's in-daemon proxy, install its public CA/env, and enforce `proxy_only` nftables over Go SSH |
 | `kaas egress status [name]` | Show redacted runtime/CA/policy status |
-| `kaas egress reload [name]` | Re-resolve delegated SecretSpec values into the proxy over a private socket |
-| `kaas egress verify [name]` | Run proxy-only direct-IP/DNS/raw-socket/clean-environment bypass probes |
-| `kaas pubkey [name]` | Generate / print sandbox SSH public key |
+| `kaas egress reload [name]` | Re-resolve delegated values into the daemon over its `0600` socket |
+| `kaas egress verify [name]` | Run proxy-only direct-IP/DNS/raw-socket/clean-environment bypass probes over Go SSH |
+| `kaas pubkey [name]` | Generate / print sandbox SSH public key over Go SSH |
 
 ### Sandbox access
 
 | Command | Description |
 |---|---|
 | `kaas ssh [name]` | SSH into the VM |
+| `kaas agent <name> -- <prompt>` | Send a coding-agent prompt (`--harness pi\|omp\|claude\|codex\|prime-agent`, `--detach`, `--cwd`) |
 | `kaas exec <name> -- <cmd>` | Run a guest command; `--detach`, `--status`, `--attach`, `--kill`, `--history` |
 | `kaas ps [name]` | Busiest guest processes |
 | `kaas cp <source> <destination>` | Copy a file between host and one sandbox |
-| `kaas ping [name]` | Ansible ping |
+| `kaas ping [name]` | Native Go SSH connectivity check |
 | `kaas services list [name]` | List published sandbox services (`*.kaas.test`) |
-| `kaas services sync [name]` | Allocate host ports, SSH forwards, reload ingress |
+| `kaas services sync [name]` | Allocate host ports, sync auto-reconnecting Go SSH forwards inside `kaas daemon` |
 | `kaas services open [name] <service>` | Print (and try to open) a service URL |
 | `kaas services status` | Show ingress runtime status |
 | `kaas dns enable` / `disable` / `status` | Install or remove local `*.kaas.test` DNS hooks |
-| `kaas ui` / `serve` | Run the localhost management dashboard (foreground) |
-| `kaas ui start` / `stop` / `status` / `open` | Background dashboard daemon; its buttons run `kaas … --jsonl` as background jobs |
+| `kaas ui` / `serve` / `start` / `stop` / `status` / `open` | Localhost management dashboard (background lifecycle delegates to `kaas daemon`) |
 
 ### Inspect and diagnose
 
 | Command | Description |
 |---|---|
-| `kaas list` | List all sandboxes (`ls`) |
+| `kaas list` | List all sandboxes (`ls`), `--refresh`, `--repo` (matches repo name/path or workspace repo/dir) |
 | `kaas inspect [name]` | Show stored and current facts for a sandbox |
+| `kaas logs [name] [phase]` | List or tail per-sandbox phase logs (`provision`, `agents`, `setup`, `pubkey`) |
 | `kaas contract show` / `adopt [name]` | Show the persisted contract and drift from the project `kaas.yaml`; explicitly re-adopt |
-| `kaas doctor [name]` | Check host prerequisites and optional sandbox connectivity |
+| `kaas doctor [name]` | Check host prerequisites (`lima`/`colima`, daemon, optional `secretspec`/`ansible`) and optional sandbox SSH connectivity |
 | `kaas events [name]` | Show recorded sandbox lifecycle events |
 
 ### Additional
@@ -594,16 +595,15 @@ separate scopes for delegated and trusted guest values. See the
 
 ## What gets installed
 
-- **System**: build-essential, git, curl, jq, ripgrep, fd, fzf, tmux, cmake, clang, …
-- **GitHub CLI**: `gh` (official apt repo)
-- **Python**: python3, pip, venv, uv
-- **Node.js**: Node 22 LTS, pnpm, yarn, typescript, tsx
-- **Go**: `/usr/local/go`
-- **Rust**: rustup stable (rustfmt, clippy)
-- **Herdr**: terminal-native coding-agent multiplexer ([herdr.dev](https://herdr.dev))
-- **Coding agents** (`kaas agents`): [Pi](https://pi.dev), [Oh My Pi](https://omp.sh), [Prime Agent](https://github.com/PrimeIntellect-ai/prime-agent)
+Driven declaratively by `provision:` in `~/.kaas/kaas.yaml` using the built-in Go Step Engine + [`mise`](https://mise.jdx.dev/) (dry-run anytime with `kaas check <name>`):
 
-Versions and lists: `ansible/group_vars/all.yml`. Tool toggles: `install_herdr`. Agent toggles: `install_pi`, `install_oh_my_pi`.
+- **System (`provision.apt`)**: `build-essential`, `git`, `curl`, `ca-certificates`, `gnupg`, `pkg-config`, `libssl-dev`, `unzip`, `tmux`, `cmake`, `clang`, `nftables`
+- **Toolchains & CLI (`provision.tools` via `mise`)**: Go (`1.24`), Node (`22`), Python (`3.13`), `uv`, Rust (`stable`), `gh`, `ripgrep`, `fd`, `fzf`, `jq` — with shims wired into every shell
+- **Node globals (`provision.npm_global`)**: `pnpm`, `yarn`, `typescript`, `tsx`
+- **Coding agents (`provision.agents`)**: [Pi](https://pi.dev), [Oh My Pi](https://omp.sh) (plus optional `claude`, `codex`, `prime-agent`)
+- **Opt-in Devbox / Nix (`provision.devbox` or workspace `devbox.json`)**: Determinate Nix + [Devbox](https://www.jetify.com/devbox) for pinned native C libs & lockfiles
+- **Workspace auto-convergence (`kaas setup` / `kaas up`)**: repos with `mise.toml` / `.tool-versions` automatically run `mise trust && mise install`; repos with `devbox.json` automatically install Nix/Devbox, run `devbox install`, and wire `devbox shellenv`
+- **Custom resources**: `provision.files` (SHA-256 + mode checked), `provision.systemd` units, and `provision.steps` (`check:` / `run:`) — plus opt-in `provisioner: ansible` if you prefer custom Ansible playbooks.
 
 ## Playbooks
 

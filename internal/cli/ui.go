@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"syscall"
 
+	"github.com/Stellar-Technology-Services/kaas/internal/daemon"
 	"github.com/Stellar-Technology-Services/kaas/internal/ui"
 	"github.com/spf13/cobra"
 )
@@ -78,7 +79,7 @@ func newUIStartCmd() *cobra.Command {
 	var listen string
 	cmd := &cobra.Command{
 		Use:   "start",
-		Short: "Start the dashboard in the background",
+		Short: "Start the unified host daemon (dashboard, ingress, egress, auto-stop)",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			app := AppFrom(cmd)
@@ -86,10 +87,22 @@ func newUIStartCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if err := ui.StartDaemon(opts); err != nil {
+			dopts, err := daemonOptions(app)
+			if err != nil {
+				return err
+			}
+			if listen != "" {
+				dopts.UIRuntime.Listen = listen
+			}
+			if err := daemon.StartDaemon(dopts); err != nil {
 				return err
 			}
 			st := ui.StatusDaemon(opts)
+			dst, _ := daemon.Call(dopts.Root, daemon.Request{Action: "status"})
+			if dst.PID > 0 {
+				st.PID = dst.PID
+				st.Running = true
+			}
 			if jsonlEnabled(cmd) {
 				emitJSONL("ui", map[string]any{
 					"action":  "start",
@@ -99,8 +112,8 @@ func newUIStartCmd() *cobra.Command {
 				})
 				return nil
 			}
-			printStyled(cmd, styleSuccess, "Started KaaS UI on http://%s (pid %d)\n", opts.Listen, st.PID)
-			printMessage(cmd, "  logs: %s\n", ui.LogFile(opts.Root))
+			printStyled(cmd, styleSuccess, "Started KaaS daemon + UI on http://%s (pid %d)\n", opts.Listen, st.PID)
+			printMessage(cmd, "  logs: %s\n", daemon.LogFile(dopts.Root))
 			return nil
 		},
 	}
@@ -111,7 +124,7 @@ func newUIStartCmd() *cobra.Command {
 func newUIStopCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "stop",
-		Short: "Stop the background dashboard",
+		Short: "Stop the background daemon / dashboard",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			app := AppFrom(cmd)
@@ -119,14 +132,18 @@ func newUIStopCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if err := ui.StopDaemon(opts); err != nil {
+			if dopts, derr := daemonOptions(app); derr == nil && daemon.Running(dopts.Root) {
+				if err := daemon.StopDaemon(dopts.Root); err != nil {
+					return err
+				}
+			} else if err := ui.StopDaemon(opts); err != nil {
 				return err
 			}
 			if jsonlEnabled(cmd) {
 				emitJSONL("ui", map[string]any{"action": "stop", "ok": true})
 				return nil
 			}
-			printStyled(cmd, styleSuccess, "Stopped KaaS UI\n")
+			printStyled(cmd, styleSuccess, "Stopped KaaS daemon / UI\n")
 			return nil
 		},
 	}
@@ -135,7 +152,7 @@ func newUIStopCmd() *cobra.Command {
 func newUIStatusCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "status",
-		Short: "Show dashboard daemon status",
+		Short: "Show dashboard / daemon status",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			app := AppFrom(cmd)
@@ -144,6 +161,15 @@ func newUIStatusCmd() *cobra.Command {
 				return err
 			}
 			st := ui.StatusDaemon(opts)
+			if dopts, derr := daemonOptions(app); derr == nil {
+				if dst, cerr := daemon.Call(dopts.Root, daemon.Request{Action: "status"}); cerr == nil && dst.OK {
+					st.PID = dst.PID
+					if dst.UIListen != "" {
+						st.Listen = dst.UIListen
+						st.Running = true
+					}
+				}
+			}
 			if jsonlEnabled(cmd) {
 				emitJSONL("ui_status", map[string]any{
 					"running": st.Running,

@@ -7,6 +7,66 @@
 output:
   jsonl: false
 
+# VM provider and guest provisioner (host config only; rejected in project kaas.yaml).
+# provider: auto (uses Colima if installed, else direct Lima via limactl) | lima | colima
+# provisioner: native (default Go SSH, no Ansible required) | ansible
+provider: auto
+provisioner: native
+
+# Host secret sources in ascending priority order (host config only).
+secrets:
+  sources: [env, dotenv, secretspec]
+  # env_file: ~/.kaas/secrets.env
+
+# Declarative native guest baseline (replaces Ansible setup.yml + group_vars).
+# Host config only (rejected in project kaas.yaml). Test with `kaas check <name>`.
+provision:
+  apt:
+    - build-essential
+    - git
+    - curl
+    - ca-certificates
+    - gnupg
+    - pkg-config
+    - libssl-dev
+    - unzip
+    - tmux
+    - cmake
+    - clang
+    - nftables
+  # Managed by mise inside the guest (~/.config/mise/config.toml + PATH shims).
+  tools:
+    go: "1.24"
+    node: "22"
+    python: "3.13"
+    uv: latest
+    rust: stable
+    gh: latest
+    ripgrep: latest
+    fd: latest
+    fzf: latest
+    jq: latest
+  npm_global: [pnpm, yarn, typescript, tsx]
+  agents: [pi, omp]
+  # Opt-in Determinate Nix + Devbox inside the guest (also auto-enabled when a
+  # project workspace contains devbox.json).
+  devbox: false
+  herdr: false
+  # files:
+  #   - path: ~/.tmux.conf
+  #     mode: "0644"
+  #     content: "set -g mouse on\n"
+  # systemd:
+  #   - name: my-service
+  #     enabled: true
+  #     content: |
+  #       [Unit]
+  #       Description=My service
+  # steps:
+  #   - name: Install bun
+  #     check: command -v bun >/dev/null 2>&1
+  #     run: curl -fsSL https://bun.sh/install | bash
+
 # Optional project bootstrap, run after base provisioning and trusted secrets deployment.
 # workspace:
 #   git_auth: agent  # agent (default), guest_key, https, or none
@@ -63,17 +123,18 @@ ansible:
     egress: egress.yml
 
 # Optional project-owned egress policy. Values must never appear here.
-# KaaS currently validates and prints this policy only (`kaas egress plan`);
-# it does not yet install a proxy or enforce proxy_only networking.
+# Use `presets:` for curated provider allowlists (anthropic, openai, google,
+# openrouter, deepseek, github, npm, pypi, golang, crates) or declare explicit
+# `rules:`. Run `kaas egress plan` to preview the effective policy.
 # egress:
 #   schema_version: 1
-#   mode: proxy_preferred
+#   mode: proxy_only
 #   default: deny
+#   presets: [anthropic, github, npm, pypi, golang]
 #   rules:
-#     - host: github.com
-#     - host: api.github.com
+#     - host: api.example.com
 #       inject_secret:
-#         key: GITHUB_TOKEN
+#         key: EXAMPLE_API_KEY
 #         type: bearer
 
 # Host-owned egress runtime; configure globally, never in project kaas.yaml.
@@ -92,7 +153,11 @@ ingress_runtime:
   domain: kaas.test
   host_port_base: 19000
 
-# Optional localhost management dashboard (kaas ui). Host-owned only.
+# Optional localhost management dashboard (kaas ui / kaas daemon). Host-owned only.
 ui_runtime:
   root: ~/.kaas/ui
   listen: 127.0.0.1:18181
+
+# Unified host daemon socket, pid, and log directory (kaas daemon). Host-owned only.
+daemon_runtime:
+  root: ~/.kaas/daemon

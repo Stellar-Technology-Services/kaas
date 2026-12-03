@@ -16,35 +16,37 @@ stay flat (`kaas create`, not `kaas vm create`).
 
 | Command | Description |
 |---|---|
-| `kaas init` | Initialize `~/.kaas`: clone Ansible from git (default `https://github.com/kaas-dev/ansible`), install config and SecretSpec; `--dir`, `--ansible-repo` |
+| `kaas init` | Initialize `~/.kaas` config and SecretSpec manifest; `--dir`, optional `--ansible-repo` |
 | `kaas project init` | Scaffold a Git project `kaas.yaml` and `scripts/kaas-setup` contract |
+| `kaas daemon start\|stop\|status\|serve\|install\|uninstall` | Unified host daemon (egress proxies, ingress + Go SSH forwards, auto-stop enforcer, web UI) |
+| `kaas base build\|status\|rm` | Build and manage the default golden `kaas-base` template auto-cloned by `kaas up` |
 | `kaas config show` | Print effective configuration and its user/project file sources |
-| `kaas deps` | Show host dependencies for this OS; `--install` installs missing ones |
-| `kaas deps galaxy` | Manually refresh Ansible Galaxy collections (`kaas up` installs them automatically) |
+| `kaas deps` | Show host dependencies (`lima` required; `colima`, `secretspec`, `ansible`, `herdr` optional); `--install` installs missing ones |
+| `kaas deps galaxy` | Refresh Ansible Galaxy collections (only needed with `provisioner: ansible`) |
 | `kaas completion …` | Shell completion |
 
 ### Machine lifecycle
 
 | Command | Description |
 |---|---|
-| `kaas up <name>` | Install dependencies, create VM, provision toolchains, agents, optional secrets, and workspace setup; `--size`, `--cpus/--memory/--disk`, `--repo/--branch`, `--trust`, `--from <template>`, `--auto-stop` |
-| `kaas create <name>` | Create / start Colima VM; `--size`, `--port`, `--cpus/--memory/--disk/--arch`, `--from <template>`, `--auto-stop` |
-| `kaas start [name]` | Start a stopped sandbox with its existing disk and registry entry; re-arms auto-stop; `--auto-stop` changes the TTL |
-| `kaas stop [name]` | Run `scripts/kaas-prestop` if present, then stop the Colima VM while preserving its disk and registry entry |
-| `kaas extend [name] --for <dur>` / `--never` | Set the auto-stop deadline to now + duration (remaining time, not additive), or disable it |
+| `kaas up [name]` | Create/clone VM (auto-infers name/repo inside Git repos; auto-clones `kaas-base`), provision, configure credentials/egress, checkout, setup; `--size`, `--cpus/--memory/--disk`, `--repo/--branch`, `--trust`, `--from`, `--no-base`, `--auto-stop` |
+| `kaas create <name>` | Create / start sandbox VM; `--size`, `--port`, `--cpus/--memory/--disk/--arch`, `--from <template>`, `--auto-stop` |
+| `kaas start [name]` | Start a stopped sandbox with its existing disk and persisted contract; restores egress/services and re-arms auto-stop |
+| `kaas stop [name]` | Run `scripts/kaas-prestop` if present, then stop the VM while preserving its disk and registry entry |
+| `kaas extend [name] --for <dur>` / `--never` | Set the auto-stop deadline to now + duration (remaining time, not additive), or disable it (auto-starts `kaas daemon`) |
 | `kaas fork <sandbox-id> <new-name>` | Clone an existing sandbox VM under a new name |
 | `kaas template save <sandbox> <template>` | Clone a sandbox's disk as a stopped **template** for `--from` (saving the same name again replaces it) |
 | `kaas template list` / `rm <template>` | List templates; delete one (`-y` skips confirmation) |
-| `kaas destroy [name]` | Confirm, then delete the Colima VM and registry row (retains registry if provider delete fails; `--force` drops registry anyway) |
+| `kaas destroy [name]` | Confirm, then delete the VM and registry row (retains registry if provider delete fails; `--force` drops registry anyway) |
 
 ### Guest readiness
 
 | Command | Description |
 |---|---|
-| `kaas provision [name]` | Install packages and language toolchains |
-| `kaas agents [name]` | Install coding agents |
-| `kaas setup [name]` | Run the repository standard `scripts/kaas-setup` contract |
-| `kaas check [name]` | Dry-run provision (`ansible --check`) |
+| `kaas provision [name]` | Converge declarative `provision:` baseline (`apt`, `mise` tools, `npm_global`, opt-in `devbox`, `files`, `systemd`, custom `steps`) over Go SSH; `--check` for dry-run |
+| `kaas agents [name]` | Install coding agents (`pi`, `omp`, `claude`, `codex`, `prime-agent`) idempotently |
+| `kaas setup [name]` | Run workspace checkout, automatic `mise.toml` / opt-in `devbox.json` convergence, Varlock validation, and `scripts/kaas-setup` over Go SSH |
+| `kaas check [name]` | Dry-run provision: reports `OK` vs `WOULD CHANGE` per step without mutating the VM |
 
 ### Secrets and egress
 
@@ -52,41 +54,40 @@ stay flat (`kaas create`, not `kaas vm create`).
 |---|---|
 | `kaas secrets init` | Verify `secretspec.toml` and print setup hints |
 | `kaas secrets set KEY` | Store a secret (`--sandbox` = profile) |
-| `kaas secrets deploy [name]` | Resolve SecretSpec and sync onto the VM |
+| `kaas secrets deploy [name]` | Resolve host secrets (env / dotenv / SecretSpec) and stream onto the VM over SSH stdin |
 | `kaas secrets check` | `secretspec check` for a profile |
-| `kaas egress plan` | Print the effective redacted project egress policy |
-| `kaas egress configure [name]` | Start proxy and configure guest CA/proxy/topology |
+| `kaas egress presets` | List built-in egress presets (`anthropic`, `openai`, `google`, `openrouter`, `deepseek`, `github`, `npm`, `pypi`, `golang`, `crates`) |
+| `kaas egress plan` | Print the effective redacted project egress policy (with presets expanded) |
+| `kaas egress configure [name]` | Start/reload in-daemon proxy and configure guest CA/env/nftables over Go SSH |
 | `kaas egress status [name]` | Show redacted proxy status |
-| `kaas egress reload [name]` | Rotate delegated values without guest deployment |
-| `kaas egress verify [name]` | Run proxy-only bypass probes |
-| `kaas pubkey [name]` | Generate / print sandbox SSH public key |
+| `kaas egress reload [name]` | Rotate delegated values over the daemon's `0600` control socket |
+| `kaas egress verify [name]` | Run proxy-only bypass probes over Go SSH |
+| `kaas pubkey [name]` | Generate / print sandbox SSH public key over Go SSH |
 
 ### Sandbox access
 
 | Command | Description |
 |---|---|
 | `kaas ssh [name]` | SSH into the VM |
+| `kaas agent <name> -- <prompt>` | Send a coding-agent prompt (`--harness pi\|omp\|claude\|codex\|prime-agent`, `--detach`, `--cwd`, `--timeout`) |
 | `kaas exec <name> -- <cmd>` | Run a command in the guest; `--detach`, `--status <id>`, `--attach <id>`, `--kill <id>`, `--history`, `--cwd`, `--timeout` |
 | `kaas ps [name]` | List the busiest guest processes |
 | `kaas cp <source> <destination>` | Copy a file between host and one sandbox |
-| `kaas ping [name]` | Ansible ping |
+| `kaas ping [name]` | Native Go SSH connectivity check |
 | `kaas services list [name]` | List published sandbox services |
-| `kaas services sync [name]` | Allocate host ports, SSH forwards, reload ingress |
+| `kaas services sync [name]` | Allocate host ports, sync auto-reconnecting Go SSH forwards inside `kaas daemon` |
 | `kaas services open [name] <service>` | Print (and try to open) a service URL |
 | `kaas services status` | Show ingress runtime status |
-| `kaas dns enable` | Install split-horizon resolver for `*.kaas.test` (sudo) |
-| `kaas dns disable` | Remove resolver hooks |
-| `kaas dns status` | Show whether DNS hooks are installed |
-| `kaas ingress serve` | Run host ingress/DNS (normally lifecycle-managed) |
-| `kaas ui` / `serve` | Localhost management dashboard (foreground; default `127.0.0.1:18181`) |
-| `kaas ui start` / `stop` / `status` / `open` | Background dashboard daemon; the UI's lifecycle buttons run `kaas … --jsonl` as background jobs |
+| `kaas dns enable` / `disable` / `status` | Manage split-horizon resolver hooks for `*.kaas.test` |
+| `kaas ui` / `serve` / `start` / `stop` / `status` / `open` | Localhost management dashboard (background lifecycle delegates to `kaas daemon`) |
 
 ### Inspect and diagnose
 
 | Command | Description |
 |---|---|
-| `kaas list` | List all sandboxes (`ls`) |
+| `kaas list` | List all sandboxes (`ls`), `--refresh`, `--repo` |
 | `kaas inspect [name]` | Show stored and current facts for a sandbox |
+| `kaas logs [name] [phase]` | List or tail phase logs (`provision`, `agents`, `setup`, `pubkey`) |
 | `kaas contract show [name]` | Print the persisted redacted contract and any drift from the project `kaas.yaml` |
 | `kaas contract adopt [name]` | Explicitly replace the persisted contract with the current project stack (reconcile) |
 | `kaas doctor [name]` | Check host prerequisites and optional sandbox connectivity |

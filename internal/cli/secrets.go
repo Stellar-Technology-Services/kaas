@@ -6,19 +6,36 @@ import (
 	"strings"
 
 	"github.com/Stellar-Technology-Services/kaas/internal/ansible"
+	"github.com/Stellar-Technology-Services/kaas/internal/guest"
 	"github.com/Stellar-Technology-Services/kaas/internal/sandbox/contract"
+	"github.com/Stellar-Technology-Services/kaas/internal/secrets"
 	"github.com/Stellar-Technology-Services/kaas/internal/secretspec"
 	"github.com/spf13/cobra"
 	"gopkg.in/yaml.v3"
 )
 
+func resolveHostSecrets(app *App, sandboxName, scope string, extraKeys ...string) (map[string]string, error) {
+	if app == nil || app.Config == nil {
+		return nil, fmt.Errorf("app not initialized")
+	}
+	return secrets.Resolve(secrets.Options{
+		Sources:    app.Config.Secrets.Sources,
+		GlobalRoot: app.Config.GlobalRoot,
+		EnvFile:    app.Config.Secrets.EnvFile,
+		ExtraKeys:  extraKeys,
+		Stdout:     commandOutputFromApp(app),
+		Stderr:     os.Stderr,
+	}, sandboxName, scope)
+}
+
 func newSecretsCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "secrets",
-		Short: "Manage API keys via SecretSpec (profile = sandbox name)",
-		Long: `Declare secrets in secretspec.toml; store values in a provider (keyring).
+		Short: "Manage API keys via SecretSpec, host env, or dotenv (profile = sandbox name)",
+		Long: `Resolve host credentials from SecretSpec (keyring), host env vars, or an
+optional host-only dotenv file (secrets.sources in ~/.kaas/kaas.yaml).
 
-Profile convention:
+Profile convention (SecretSpec):
   default     — shared keys for every sandbox
   <sandbox>   — per-instance overrides (same name as kaas create <name>)
 
@@ -45,9 +62,9 @@ func newSecretsInitCmd() *cobra.Command {
 			if app == nil || app.Config == nil {
 				return fmt.Errorf("app not initialized")
 			}
-			root, err := requireRepoRoot(app)
-			if err != nil {
-				return err
+			root := app.Config.GlobalRoot
+			if root == "" {
+				return fmt.Errorf("KaaS global workspace not found; run kaas init")
 			}
 			client := newSecretSpecClient(app, root)
 			if err := client.Available(); err != nil {
@@ -79,9 +96,9 @@ func newSecretsSetCmd() *cobra.Command {
 			if app == nil || app.Config == nil {
 				return fmt.Errorf("app not initialized")
 			}
-			root, err := requireRepoRoot(app)
-			if err != nil {
-				return err
+			root := app.Config.GlobalRoot
+			if root == "" {
+				return fmt.Errorf("KaaS global workspace not found; run kaas init")
 			}
 			client := newSecretSpecClient(app, root)
 			if err := client.Available(); err != nil {
@@ -107,7 +124,7 @@ func newSecretsDeployCmd() *cobra.Command {
 	var scope string
 	cmd := &cobra.Command{
 		Use:   "deploy [name]",
-		Short: "Resolve SecretSpec (default ∪ sandbox profile) and deploy onto the VM",
+		Short: "Resolve host secrets (SecretSpec / env / dotenv) and deploy onto the VM",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			store, app, err := openStore(cmd)
@@ -129,53 +146,55 @@ func newSecretsDeployCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			// SecretSpec lives in the user-global workspace (~/.kaas), not the
-			// control repo that registered the sandbox (sb.RepoPath).
-			root, err := requireRepoRoot(app)
-			if err != nil {
-				return err
-			}
 			if sb.RepoPath != "" {
 				app.Config.RepoRoot = sb.RepoPath
 			}
 
-			client := newSecretSpecClient(app, root)
-			if err := client.Available(); err != nil {
-				return err
-			}
-			if err := client.EnsureManifest(); err != nil {
-				return err
-			}
-
-			resolved, err := client.ResolveSandbox(name, scope)
+			resolved, err := resolveHostSecrets(app, name, scope)
 			if err != nil {
 				return err
 			}
 			if len(resolved) == 0 {
-				// SecretSpec declarations may all be optional. An empty resolution is
-				// a valid first-run state, not a failed sandbox lifecycle phase.
 				recordEvent(store, name, "secrets", "skipped", "no secrets resolved")
 				printStyled(cmd, styleWarn, "No secrets resolved for %s; skipping deployment\n", name)
 				return nil
 			}
 
-			ansibleVars := secretspec.ToAnsibleVars(resolved)
-			tmp, err := writeTempSecretsYAML(ansibleVars)
-			if err != nil {
-				return err
+			app.Log.Info("deploying secrets", "sandbox", name, "count", len(resolved), "scope", scope, "provisioner", app.Config.Provisioner)
+			if app.Config.Provisioner == "ansible" {
+				ansibleVars := secretspec.ToAnsibleVars(resolved)
+				tmp, err := writeTempSecretsYAML(ansibleVars)
+				if err != nil {
+					return err
+				}
+				defer os.Remove(tmp)
+				_ = store.Close()
+				err = runNamedPlaybook(cmd, []string{name}, "secrets", func(app *App) string {
+					return app.Config.Ansible.Playbooks.Secrets
+				}, ansible.PlaybookOpts{
+					ExtraArgs: []string{"-e", "@" + tmp},
+				})
+				if err != nil {
+					return err
+				}
+				printStyled(cmd, styleSuccess, "Deployed %d secret(s) to %s via Ansible\n", len(ansibleVars), name)
+				return nil
 			}
-			defer os.Remove(tmp)
 
-			app.Log.Info("deploying secrets", "sandbox", name, "count", len(ansibleVars), "scope", scope)
-			err = runNamedPlaybook(cmd, []string{name}, "secrets", func(app *App) string {
-				return app.Config.Ansible.Playbooks.Secrets
-			}, ansible.PlaybookOpts{
-				ExtraArgs: []string{"-e", "@" + tmp},
-			})
+			// Default native path: stream exports directly over SSH stdin —
+			// zero plaintext temp files on the host, zero Ansible dependency.
+			cl, err := guest.Dial(cmd.Context(), guest.EndpointFromSandbox(*sb))
 			if err != nil {
+				recordEvent(store, name, "secrets", "failed", err.Error())
 				return err
 			}
-			printStyled(cmd, styleSuccess, "Deployed %d secret(s) to %s via SecretSpec\n", len(ansibleVars), name)
+			defer cl.Close()
+			if err := cl.DeploySecrets(cmd.Context(), resolved); err != nil {
+				recordEvent(store, name, "secrets", "failed", err.Error())
+				return err
+			}
+			recordEvent(store, name, "secrets", "ok", fmt.Sprintf("%d key(s)", len(resolved)))
+			printStyled(cmd, styleSuccess, "Deployed %d secret(s) to %s\n", len(resolved), name)
 			return nil
 		},
 	}
@@ -193,9 +212,9 @@ func newSecretsCheckCmd() *cobra.Command {
 			if app == nil || app.Config == nil {
 				return fmt.Errorf("app not initialized")
 			}
-			root, err := requireRepoRoot(app)
-			if err != nil {
-				return err
+			root := app.Config.GlobalRoot
+			if root == "" {
+				return fmt.Errorf("KaaS global workspace not found; run kaas init")
 			}
 			client := newSecretSpecClient(app, root)
 			if err := client.Available(); err != nil {

@@ -47,14 +47,14 @@ flowchart LR
 
 | Layer | Role |
 |---|---|
-| **`kaas` CLI** | VM orchestration, SecretSpec selection, proxy lifecycle, redacted events, and guest configuration |
-| **Colima / Lima** | Persistent Ubuntu guests, with SSH published on a per-sandbox localhost port |
-| **SecretSpec provider** | Host-side declaration and storage; profile `default ∪ <sandbox>` supplies either deployment path |
-| **Host egress proxy** | Holds delegated values in memory, matches HTTP(S) destinations, injects credentials, and owns the private interception CA |
-| **Host ingress + DNS** | Loopback HTTP reverse proxy (Host routing + catalog) and optional `*.kaas.test` DNS stub; SSH `-L` publishes guest listeners |
-| **Local web UI** | Optional loopback dashboard (`kaas ui`, default `127.0.0.1:18181`) over the same SQLite registry; lifecycle buttons spawn `kaas … --jsonl` **jobs** and poll them; separate from the ingress catalog |
-| **Ansible** | Installs toolchains; writes explicitly injected secrets or, separately, installs only the proxy public CA, variables, placeholders, and nftables rules |
-| **SQLite state** | Sandbox, service registry, and redacted egress metadata. It stores no credential values or private CA material |
+| **`kaas` CLI** | VM orchestration, secret resolution, guest SSH engine, redacted events, and contract persistence |
+| **Lima / Colima** | Persistent Ubuntu guests (`provider: auto \| lima \| colima`), with SSH published on a per-sandbox localhost port |
+| **Unified host daemon (`kaas daemon`)** | Auto-started single process owning multi-sandbox streaming egress proxies, loopback HTTP ingress + UDP DNS + auto-reconnecting Go SSH forwards, auto-stop deadline enforcement, and the embedded local web UI (`127.0.0.1:18181`) |
+| **Native Go SSH engine (`internal/guest`)** | Pure-Go SSH guest operations (`pubkey`, `ping`, `checkout`, `setup`, `secrets deploy`, `egress configure/verify`, `exec`, `ps`) — version-locked to the binary, zero Ansible requirement |
+| **Declarative Step Engine (`internal/provision`)** | Built-in idempotent convergence engine (`apt`, `mise` tools, `npm_global`, opt-in `devbox`/Nix, `files`, `systemd`, custom `steps`) with real `kaas check` dry-run and automatic `mise.toml` / `devbox.json` workspace convergence |
+| **Secret sources (`internal/secrets`)** | Host-side resolution across host env vars, optional host dotenv file, and/or SecretSpec (`default ∪ <sandbox>`) |
+| **Optional Ansible** | Opt-in playbook provisioner (`provisioner: ansible`) for users maintaining custom `~/.kaas/ansible` playbooks |
+| **SQLite state** | Sandbox registry, redacted contracts, services, jobs, commands, and locked operation claims (`idx_sandbox_operations_active`). Never stores credential values or private CA material |
 
 ## End-to-end control flow
 
@@ -111,10 +111,14 @@ template, the contract and SecretSpec profile are the environment.
 
 **Auto-stop** is two columns on `sandboxes`: `auto_stop_ttl` (seconds, kept
 across stops) and `auto_stop_at` (deadline while running, cleared on stop,
-re-armed as now + TTL on each start). `kaas extend` rewrites both. The UI daemon
-(`internal/ui/autostop.go`) ticks every 30 s and starts a `kaas stop` job for
-overdue, running, non-template sandboxes with no active job. The CLI never
-stops a VM on its own.
+re-armed as now + TTL on each start). `kaas extend` rewrites both and ensures
+the unified `kaas daemon` is running. The daemon ticks every 30 s and stops
+overdue, running, non-template sandboxes that have no active job and no running
+detached guest command. Auto-stop works even when nobody opens the browser UI.
+
+**Golden base template (`kaas-base`):** `kaas base build` creates a stopped
+template pre-loaded with toolchains and coding agents. When `kaas-base` exists,
+`kaas up` clones it automatically (pass `--no-base` to opt out).
 
 **Phase logs**: `runProvision`, `runNamedPlaybook`, and `runWorkspaceSetup`
 tee their Ansible/SSH streams to `<paths.logs_dir>/<sandbox>/<phase>.log`

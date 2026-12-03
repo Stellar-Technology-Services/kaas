@@ -81,3 +81,37 @@ func TestApplyTrust(t *testing.T) {
 		t.Fatalf("trusted must leave egress alone: %v %+v", err, cfg.Egress)
 	}
 }
+
+func TestApplyTrustWithSecretsAndSanitizeName(t *testing.T) {
+	cfg := config.BuiltIn()
+	if err := applyTrustWithSecrets(&cfg, "untrusted", map[string]string{
+		"ANTHROPIC_API_KEY": "sk-ant-demo",
+		"GITHUB_TOKEN":      "ghp_demo",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var hasAnthropic, hasGitHubCred bool
+	for _, r := range cfg.Egress.Rules {
+		if r.Host == "api.anthropic.com" && r.InjectSecret != nil && r.InjectSecret.Key == "ANTHROPIC_API_KEY" {
+			hasAnthropic = true
+		}
+		if r.Host == "api.github.com" && r.InjectSecret != nil && r.InjectSecret.Key == "GITHUB_TOKEN" {
+			hasGitHubCred = true
+		}
+	}
+	if !hasAnthropic || !hasGitHubCred {
+		t.Fatalf("expected smart untrusted presets to inject available keys: %+v", cfg.Egress.Rules)
+	}
+
+	cases := map[string]string{
+		"My_Cool.Project": "my-cool-project",
+		"default":         "sandbox",
+		"---":             "sandbox",
+		"payments-api":    "payments-api",
+	}
+	for in, want := range cases {
+		if got := sanitizeSandboxName(in); got != want {
+			t.Errorf("sanitizeSandboxName(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

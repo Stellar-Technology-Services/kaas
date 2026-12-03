@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/Stellar-Technology-Services/kaas/internal/config"
+	"github.com/Stellar-Technology-Services/kaas/internal/egress"
 )
 
 // LayerFromConfig maps a config fragment into a resolution layer.
@@ -98,14 +99,18 @@ func WorkspaceFromConfig(cfg config.Config) WorkspaceContract {
 // Mode is delegated when egress uses a proxy mode; otherwise open.
 // Keys are credential key identifiers only.
 func SecretsFromConfig(cfg config.Config) SecretContract {
+	expanded := cfg.Egress
+	if e, err := egress.ExpandPresets(cfg.Egress); err == nil {
+		expanded = e
+	}
 	mode := SecretModeOpen
-	switch cfg.Egress.Mode {
+	switch expanded.Mode {
 	case "proxy_preferred", "proxy_only":
 		mode = SecretModeDelegated
 	}
 	var keys []SecretReference
 	seen := map[string]bool{}
-	for _, rule := range cfg.Egress.Rules {
+	for _, rule := range expanded.Rules {
 		if rule.InjectSecret == nil {
 			continue
 		}
@@ -120,17 +125,23 @@ func SecretsFromConfig(cfg config.Config) SecretContract {
 }
 
 // EgressFromConfig maps policy identifiers and credential key refs only.
+// Presets are expanded into concrete rules before hashing/persisting so the
+// persisted contract is self-contained and reviewable.
 // Host-owned EgressRuntime (listen host, CA material) is intentionally omitted.
 func EgressFromConfig(cfg config.Config) EgressContract {
-	if cfg.Egress.SchemaVersion == 0 && cfg.Egress.Mode == "" && cfg.Egress.Default == "" && len(cfg.Egress.Rules) == 0 {
+	if cfg.Egress.SchemaVersion == 0 && cfg.Egress.Mode == "" && cfg.Egress.Default == "" && len(cfg.Egress.Rules) == 0 && len(cfg.Egress.Presets) == 0 {
 		return EgressContract{}
 	}
-	out := EgressContract{
-		SchemaVersion: cfg.Egress.SchemaVersion,
-		Mode:          cfg.Egress.Mode,
-		Default:       cfg.Egress.Default,
+	expanded := cfg.Egress
+	if e, err := egress.ExpandPresets(cfg.Egress); err == nil {
+		expanded = e
 	}
-	for _, rule := range cfg.Egress.Rules {
+	out := EgressContract{
+		SchemaVersion: expanded.SchemaVersion,
+		Mode:          expanded.Mode,
+		Default:       expanded.Default,
+	}
+	for _, rule := range expanded.Rules {
 		hr := EgressHostRule{Host: rule.Host}
 		if rule.InjectSecret != nil {
 			hr.CredentialKey = rule.InjectSecret.Key
@@ -138,6 +149,66 @@ func EgressFromConfig(cfg config.Config) EgressContract {
 			hr.Header = rule.InjectSecret.Header
 		}
 		out.Rules = append(out.Rules, hr)
+	}
+	return out
+}
+
+// EgressToConfig converts a persisted EgressContract back into a runtime
+// config.Egress policy so resume paths honor the persisted contract instead
+// of re-reading the caller's CWD config.
+func EgressToConfig(e EgressContract) config.Egress {
+	if e.SchemaVersion == 0 && e.Mode == "" && e.Default == "" && len(e.Rules) == 0 {
+		return config.Egress{}
+	}
+	out := config.Egress{
+		SchemaVersion: e.SchemaVersion,
+		Mode:          e.Mode,
+		Default:       e.Default,
+	}
+	for _, r := range e.Rules {
+		rule := config.EgressRule{Host: r.Host}
+		if r.CredentialKey != "" {
+			rule.InjectSecret = &config.EgressCredential{
+				Key:    r.CredentialKey,
+				Type:   r.Injection,
+				Header: r.Header,
+			}
+		}
+		out.Rules = append(out.Rules, rule)
+	}
+	return out
+}
+
+// WorkspaceToConfig converts a persisted WorkspaceContract back into a
+// config.Workspace so checkout/varlock/setup always obey the persisted contract.
+func WorkspaceToConfig(w WorkspaceContract) config.Workspace {
+	gitAuth := w.GitAuth
+	if gitAuth == "" {
+		gitAuth = "agent"
+	}
+	out := config.Workspace{
+		GitAuth: gitAuth,
+		Varlock: config.Varlock{
+			Schema:          w.Varlock.Schema,
+			ValidateCommand: w.Varlock.ValidateCommand,
+		},
+		Sources: make([]config.WorkspaceSource, 0, len(w.Sources)),
+	}
+	for _, src := range w.Sources {
+		out.Sources = append(out.Sources, config.WorkspaceSource{
+			Repository: src.Repository,
+			Branch:     src.Branch,
+			Directory:  src.Directory,
+		})
+	}
+	if len(w.Services) > 0 {
+		out.Services = make(map[string]config.WorkspaceService, len(w.Services))
+		for _, svc := range w.Services {
+			out.Services[svc.Name] = config.WorkspaceService{
+				Port:   svc.Port,
+				Scheme: svc.Scheme,
+			}
+		}
 	}
 	return out
 }

@@ -73,6 +73,9 @@ func newStartCmd() *cobra.Command {
 			if err := armAutoStop(store, name, autoStop, "", cmd.Flags().Changed("auto-stop")); err != nil {
 				return err
 			}
+			if refreshed, getErr := store.GetSandbox(name); getErr == nil && refreshed.AutoStopAt != nil {
+				_ = ensureDaemonRunning(app)
+			}
 			printStyled(cmd, styleSuccess, "Started sandbox %s (port %d)\n", name, sb.SSHPort)
 			printAutoStop(cmd, store, name)
 			return nil
@@ -88,7 +91,7 @@ func newCreateCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "create <name>",
-		Short: "Create or start a Colima sandbox VM",
+		Short: "Create or start a sandbox VM",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			app := AppFrom(cmd)
@@ -113,6 +116,9 @@ func newCreateCmd() *cobra.Command {
 			defer store.Close()
 			if err := armAutoStop(store, args[0], autoStop, app2.Config.Defaults.AutoStop, cmd.Flags().Changed("auto-stop")); err != nil {
 				return err
+			}
+			if refreshed, getErr := store.GetSandbox(args[0]); getErr == nil && refreshed.AutoStopAt != nil {
+				_ = ensureDaemonRunning(app2)
 			}
 			printAutoStop(cmd, store, args[0])
 			return nil

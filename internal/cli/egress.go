@@ -5,36 +5,84 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"github.com/Stellar-Technology-Services/kaas/internal/ansible"
-	"github.com/Stellar-Technology-Services/kaas/internal/config"
-	"github.com/Stellar-Technology-Services/kaas/internal/egress"
-	eruntime "github.com/Stellar-Technology-Services/kaas/internal/egress/runtime"
-	"github.com/Stellar-Technology-Services/kaas/internal/sandbox/contract"
-	"github.com/Stellar-Technology-Services/kaas/internal/state"
-	"github.com/spf13/cobra"
-	"gopkg.in/yaml.v3"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
-	"time"
+
+	"github.com/Stellar-Technology-Services/kaas/internal/ansible"
+	"github.com/Stellar-Technology-Services/kaas/internal/config"
+	"github.com/Stellar-Technology-Services/kaas/internal/daemon"
+	"github.com/Stellar-Technology-Services/kaas/internal/egress"
+	eruntime "github.com/Stellar-Technology-Services/kaas/internal/egress/runtime"
+	"github.com/Stellar-Technology-Services/kaas/internal/guest"
+	"github.com/Stellar-Technology-Services/kaas/internal/sandbox"
+	"github.com/Stellar-Technology-Services/kaas/internal/sandbox/contract"
+	"github.com/Stellar-Technology-Services/kaas/internal/state"
+	"github.com/spf13/cobra"
+	"gopkg.in/yaml.v3"
 )
 
 func newEgressCmd() *cobra.Command {
 	cmd := &cobra.Command{Use: "egress", Short: "Manage delegated-credential HTTP(S) egress"}
-	cmd.AddCommand(newEgressPlanCmd(), newEgressServeCmd(), newEgressConfigureCmd(), newEgressReloadCmd(), newEgressStatusCmd(), newEgressVerifyCmd())
+	cmd.AddCommand(
+		newEgressPlanCmd(),
+		newEgressPresetsCmd(),
+		newEgressConfigureCmd(),
+		newEgressReloadCmd(),
+		newEgressStatusCmd(),
+		newEgressVerifyCmd(),
+		newEgressServeCmd(), // hidden legacy plumbing
+	)
 	return cmd
 }
+
+func newEgressPresetsCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "presets",
+		Short: "List built-in egress presets (anthropic, openai, github, npm, pypi, golang, crates, ...)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			names := egress.PresetNames()
+			if jsonlEnabled(cmd) {
+				for _, n := range names {
+					p, _ := egress.LookupPreset(n)
+					emitJSONL("egress_preset", map[string]any{"name": p.Name, "description": p.Description, "secret_key": p.SecretKey, "rules": p.Rules})
+				}
+				return nil
+			}
+			rows := make([][]string, 0, len(names))
+			for _, n := range names {
+				p, _ := egress.LookupPreset(n)
+				key := p.SecretKey
+				if key == "" {
+					key = "-"
+				}
+				hosts := make([]string, 0, len(p.Rules))
+				for _, r := range p.Rules {
+					hosts = append(hosts, r.Host)
+				}
+				rows = append(rows, []string{p.Name, key, strings.Join(hosts, ", "), p.Description})
+			}
+			writeTable(commandOutput(cmd), []string{"PRESET", "SECRET KEY", "HOSTS", "DESCRIPTION"}, rows, tableOpts{})
+			return nil
+		},
+	}
+}
+
 func newEgressPlanCmd() *cobra.Command {
 	return &cobra.Command{Use: "plan", Short: "Print the effective redacted egress policy", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, args []string) error {
 		app := AppFrom(cmd)
 		if app == nil || app.Config == nil {
 			return fmt.Errorf("app not initialized")
 		}
-		plan := egress.Plan(app.Config.Egress)
+		expanded, err := egress.ExpandPresets(app.Config.Egress)
+		if err != nil {
+			return err
+		}
+		plan := egress.Plan(expanded)
 		if plan.SchemaVersion == 0 {
 			return fmt.Errorf("no egress policy configured")
 		}
@@ -55,35 +103,37 @@ func newEgressPlanCmd() *cobra.Command {
 		return nil
 	}}
 }
+
 func newEgressServeCmd() *cobra.Command {
 	var root string
-	c := &cobra.Command{Use: "serve <name>", Short: "Run the host-owned egress proxy (normally lifecycle-managed)", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
-		ctx, cancel := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
-		defer cancel()
-		return eruntime.Serve(ctx, root, args[0], os.Stdin)
-	}}
+	c := &cobra.Command{
+		Use:    "serve <name>",
+		Short:  "Run a standalone egress proxy (legacy; superseded by kaas daemon)",
+		Hidden: true,
+		Args:   cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx, cancel := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+			defer cancel()
+			return eruntime.Serve(ctx, root, args[0], os.Stdin)
+		},
+	}
 	c.Flags().StringVar(&root, "runtime-root", "", "host runtime root")
 	return c
 }
-func referencedCredentials(app *App, name string) (map[string]string, error) {
+
+func referencedCredentials(app *App, name string, policy config.Egress) (map[string]string, error) {
 	keys := map[string]config.EgressCredential{}
-	for _, r := range app.Config.Egress.Rules {
+	extraKeys := make([]string, 0)
+	for _, r := range policy.Rules {
 		if r.InjectSecret != nil {
 			keys[r.InjectSecret.Key] = *r.InjectSecret
+			extraKeys = append(extraKeys, r.InjectSecret.Key)
 		}
 	}
 	if len(keys) == 0 {
 		return map[string]string{}, nil
 	}
-	root := app.Config.GlobalRoot
-	if root == "" {
-		return nil, fmt.Errorf("KaaS global workspace not found; run kaas init")
-	}
-	client := newSecretSpecClient(app, root)
-	if err := client.Available(); err != nil {
-		return nil, err
-	}
-	all, err := client.ResolveSandbox(name, "")
+	all, err := resolveHostSecrets(app, name, "", extraKeys...)
 	if err != nil {
 		return nil, err
 	}
@@ -91,7 +141,7 @@ func referencedCredentials(app *App, name string) (map[string]string, error) {
 	for key, credential := range keys {
 		v := all[key]
 		if v == "" {
-			return nil, fmt.Errorf("delegated SecretSpec key %s is unresolved", key)
+			return nil, fmt.Errorf("delegated credential %s is unresolved (set in env, dotenv, or SecretSpec)", key)
 		}
 		if credential.Type == "basic" && !strings.Contains(v, ":") {
 			return nil, fmt.Errorf("delegated basic key %s must have username:password form", key)
@@ -100,74 +150,72 @@ func referencedCredentials(app *App, name string) (map[string]string, error) {
 	}
 	return out, nil
 }
-func ensureEgress(cmd *cobra.Command, sb *state.Sandbox, app *App) (eruntime.Status, error) {
-	if app.Config.Egress.Mode == "open" || app.Config.Egress.Mode == "" {
+
+// ensureEgress ensures the sandbox's in-process egress proxy is running inside
+// the unified host daemon (zero extra per-sandbox OS processes).
+func ensureEgress(cmd *cobra.Command, store *state.Store, sb *state.Sandbox, app *App, policy config.Egress) (eruntime.Status, error) {
+	_ = cmd
+	if policy.Mode == "open" || policy.Mode == "" {
 		return eruntime.Status{}, nil
 	}
-	creds, e := referencedCredentials(app, sb.Name)
+	creds, e := referencedCredentials(app, sb.Name, policy)
 	if e != nil {
 		return eruntime.Status{}, e
 	}
-	if st, statusErr := eruntime.Call(app.Config.EgressRuntime.Root, sb.Name, eruntime.Request{Action: "status"}); statusErr == nil && st.Running {
-		// Reconfigure is also a rotation point; values remain on the private socket.
-		return eruntime.Call(app.Config.EgressRuntime.Root, sb.Name, eruntime.Request{Action: "reload", Credentials: creds})
+	if err := ensureDaemonRunning(app); err != nil {
+		return eruntime.Status{}, fmt.Errorf("start kaas daemon for egress: %w", err)
 	}
 	port := sb.EgressPort
 	if port == 0 {
-		port = app.Config.EgressRuntime.PortBase + (sb.SSHPort - app.Config.Defaults.SSHPortBase)
-		if port < 1 || port > 65535 {
-			return eruntime.Status{}, fmt.Errorf("allocated egress port out of range")
+		used, err := store.UsedEgressPorts()
+		if err != nil {
+			return eruntime.Status{}, err
 		}
-	}
-	exe, e := os.Executable()
-	if e != nil {
-		return eruntime.Status{}, e
-	}
-	args := []string{}
-	if app.Config.ConfigPath != "" {
-		args = append(args, "--config", app.Config.ConfigPath)
-	}
-	args = append(args, "--state", app.Config.State.Path, "egress", "serve", sb.Name, "--runtime-root", app.Config.EgressRuntime.Root)
-	child := exec.Command(exe, args...)
-	stdin, e := child.StdinPipe()
-	if e != nil {
-		return eruntime.Status{}, e
-	}
-	child.Stdout, child.Stderr = openDevNull(), openDevNull()
-	if e = child.Start(); e != nil {
-		return eruntime.Status{}, e
-	}
-	bootstrap := eruntime.Bootstrap{Policy: app.Config.Egress, Credentials: creds, Listen: app.Config.EgressRuntime.ListenHost + ":" + strconv.Itoa(port)}
-	if e = json.NewEncoder(stdin).Encode(bootstrap); e != nil {
-		return eruntime.Status{}, e
-	}
-	_ = stdin.Close()
-	go child.Wait()
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if st, e := eruntime.Call(app.Config.EgressRuntime.Root, sb.Name, eruntime.Request{Action: "status"}); e == nil {
-			sb.EgressPort = port
-			return st, nil
+		allocated, err := sandbox.NextPort(app.Config.EgressRuntime.PortBase, used)
+		if err != nil {
+			return eruntime.Status{}, fmt.Errorf("allocate egress port: %w", err)
 		}
-		time.Sleep(100 * time.Millisecond)
+		port = allocated
 	}
-	return eruntime.Status{}, fmt.Errorf("egress proxy failed to become ready")
+	resp, err := daemon.Call(app.Config.DaemonRuntime.Root, daemon.Request{
+		Action:      "egress_ensure",
+		Sandbox:     sb.Name,
+		Listen:      app.Config.EgressRuntime.ListenHost + ":" + strconv.Itoa(port),
+		Policy:      policy,
+		Credentials: creds,
+	})
+	if err != nil {
+		return eruntime.Status{}, err
+	}
+	sb.EgressPort = port
+	st := eruntime.Status{Running: true, PID: resp.PID}
+	if resp.Egress != nil {
+		st.Running = resp.Egress.Running
+		st.Listen = resp.Egress.Listen
+		st.CAFingerprint = resp.Egress.CAFingerprint
+	}
+	return st, nil
 }
+
 func openDevNull() *os.File { f, _ := os.OpenFile(os.DevNull, os.O_RDWR, 0); return f }
+
 func egressPolicyHash(p any) string {
 	b, _ := json.Marshal(p)
 	s := sha256.Sum256(b)
 	return hex.EncodeToString(s[:])
 }
+
 func configureEgress(cmd *cobra.Command, name string) error {
 	store, app, e := openStore(cmd)
 	if e != nil {
 		return e
 	}
 	defer store.Close()
-	if c, adopted, err := ensureContract(cmd.Context(), app, name, contract.NewStoreRepository(store)); err != nil {
+	c, adopted, err := ensureContract(cmd.Context(), app, name, contract.NewStoreRepository(store))
+	if err != nil {
 		return err
-	} else if adopted {
+	}
+	if adopted {
 		printContractAdoption(cmd, name, c)
 	}
 	sb, e := loadSandbox(store, name)
@@ -177,10 +225,15 @@ func configureEgress(cmd *cobra.Command, name string) error {
 	if sb.RepoPath != "" {
 		app.Config.RepoRoot = sb.RepoPath
 	}
-	if app.Config.Egress.Mode == "" || app.Config.Egress.Mode == "open" {
+	// Honor the persisted contract as sole authority on resume (never CWD).
+	policy := contract.EgressToConfig(c.Egress)
+	if expanded, err := egress.ExpandPresets(policy); err == nil {
+		policy = expanded
+	}
+	if policy.Mode == "" || policy.Mode == "open" {
 		return nil
 	}
-	st, e := ensureEgress(cmd, sb, app)
+	st, e := ensureEgress(cmd, store, sb, app, policy)
 	if e != nil {
 		recordEvent(store, name, "egress", "failed", e.Error())
 		return e
@@ -188,26 +241,62 @@ func configureEgress(cmd *cobra.Command, name string) error {
 	host := app.Config.EgressRuntime.GuestHost
 	proxyURL := "http://" + host + ":" + strconv.Itoa(sb.EgressPort)
 	keys := []string{}
-	for _, r := range app.Config.Egress.Rules {
+	for _, r := range policy.Rules {
 		if r.InjectSecret != nil {
 			keys = append(keys, r.InjectSecret.Key)
 		}
 	}
-	vars := map[string]any{"egress_mode": app.Config.Egress.Mode, "egress_proxy_host": host, "egress_proxy_port": sb.EgressPort, "egress_proxy_url": proxyURL, "egress_ca_file": filepath.Join(eruntime.Dir(app.Config.EgressRuntime.Root, name), "ca.pem"), "egress_placeholder_keys": keys}
-	tmp, e := writePublicYAML(vars)
-	if e != nil {
-		return e
+	caFile := filepath.Join(eruntime.Dir(app.Config.EgressRuntime.Root, name), "ca.pem")
+
+	if app.Config.Provisioner == "ansible" {
+		vars := map[string]any{
+			"egress_mode":             policy.Mode,
+			"egress_proxy_host":       host,
+			"egress_proxy_port":       sb.EgressPort,
+			"egress_proxy_url":        proxyURL,
+			"egress_ca_file":          caFile,
+			"egress_placeholder_keys": keys,
+		}
+		tmp, e := writePublicYAML(vars)
+		if e != nil {
+			return e
+		}
+		defer os.Remove(tmp)
+		runner := newRunner(app)
+		if e = runner.RunPlaybook(cmd.Context(), ansible.PlaybookOpts{Playbook: app.Config.Ansible.Playbooks.Egress, Sandbox: *sb, ExtraArgs: []string{"-e", "@" + tmp}}); e != nil {
+			recordEvent(store, name, "egress", "failed", e.Error())
+			return e
+		}
+	} else {
+		// Default native path: install CA, profile env, placeholders, and
+		// nftables policy directly over Go SSH (version-locked to this binary).
+		caPEM, err := os.ReadFile(caFile)
+		if err != nil {
+			recordEvent(store, name, "egress", "failed", err.Error())
+			return fmt.Errorf("read proxy public CA %s: %w", caFile, err)
+		}
+		cl, err := guest.Dial(cmd.Context(), guest.EndpointFromSandbox(*sb))
+		if err != nil {
+			recordEvent(store, name, "egress", "failed", err.Error())
+			return err
+		}
+		defer cl.Close()
+		if err := cl.ConfigureEgress(cmd.Context(), guest.EgressGuestConfig{
+			Mode:            policy.Mode,
+			ProxyHost:       host,
+			ProxyPort:       sb.EgressPort,
+			CACertPEM:       caPEM,
+			PlaceholderKeys: keys,
+		}); err != nil {
+			recordEvent(store, name, "egress", "failed", err.Error())
+			return err
+		}
 	}
-	defer os.Remove(tmp)
-	runner := newRunner(app)
-	if e = runner.RunPlaybook(cmd.Context(), ansible.PlaybookOpts{Playbook: app.Config.Ansible.Playbooks.Egress, Sandbox: *sb, ExtraArgs: []string{"-e", "@" + tmp}}); e != nil {
-		recordEvent(store, name, "egress", "failed", e.Error())
-		return e
-	}
-	sb.EgressMode = app.Config.Egress.Mode
+
+	sb.EgressMode = policy.Mode
 	sb.EgressStatus = "running"
 	sb.EgressCAFingerprint = st.CAFingerprint
-	sb.EgressPolicyHash = egressPolicyHash(app.Config.Egress)
+	sb.EgressPolicyHash = egressPolicyHash(policy)
 	if e = store.UpdateSandbox(*sb); e != nil {
 		return e
 	}
@@ -215,6 +304,7 @@ func configureEgress(cmd *cobra.Command, name string) error {
 	printStyled(cmd, styleSuccess, "Configured %s egress for %s (proxy %s)\n", sb.EgressMode, name, proxyURL)
 	return nil
 }
+
 func writePublicYAML(v any) (string, error) {
 	f, e := os.CreateTemp("", "kaas-egress-public-*.yml")
 	if e != nil {
@@ -229,6 +319,7 @@ func writePublicYAML(v any) (string, error) {
 	}
 	return p, e
 }
+
 func resolveName(cmd *cobra.Command, args []string) (string, error) {
 	store, _, e := openStore(cmd)
 	if e != nil {
@@ -237,6 +328,7 @@ func resolveName(cmd *cobra.Command, args []string) (string, error) {
 	defer store.Close()
 	return resolveSandboxName(cmd, store, args)
 }
+
 func newEgressConfigureCmd() *cobra.Command {
 	return &cobra.Command{Use: "configure [name]", Short: "Start/reload proxy and configure guest trust and topology", Args: cobra.MaximumNArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		n, e := resolveName(cmd, args)
@@ -246,6 +338,7 @@ func newEgressConfigureCmd() *cobra.Command {
 		return configureEgress(cmd, n)
 	}}
 }
+
 func newEgressReloadCmd() *cobra.Command {
 	return &cobra.Command{Use: "reload [name]", Short: "Reload delegated values over the private control socket", Args: cobra.MaximumNArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		store, app, e := openStore(cmd)
@@ -261,24 +354,38 @@ func newEgressReloadCmd() *cobra.Command {
 		if e != nil {
 			return e
 		}
+		c, adopted, err := ensureContract(cmd.Context(), app, n, contract.NewStoreRepository(store))
+		if err != nil {
+			return err
+		}
+		if adopted {
+			printContractAdoption(cmd, n, c)
+		}
 		app.Config.RepoRoot = sb.RepoPath
-		creds, e := referencedCredentials(app, n)
+		policy := contract.EgressToConfig(c.Egress)
+		creds, e := referencedCredentials(app, n, policy)
 		if e != nil {
 			return e
 		}
-		st, e := eruntime.Call(app.Config.EgressRuntime.Root, n, eruntime.Request{Action: "reload", Credentials: creds})
-		if e != nil {
-			return e
+		resp, err := daemon.Call(app.Config.DaemonRuntime.Root, daemon.Request{
+			Action:      "egress_reload",
+			Sandbox:     n,
+			Policy:      policy,
+			Credentials: creds,
+		})
+		if err != nil {
+			return err
 		}
 		recordEvent(store, n, "egress_reload", "ok", "delegated credentials reloaded")
 		if jsonlEnabled(cmd) {
-			emitJSONL("egress_status", map[string]any{"status": st})
+			emitJSONL("egress_status", map[string]any{"status": resp.Egress})
 			return nil
 		}
 		printStyled(cmd, styleSuccess, "Reloaded delegated credentials for %s\n", n)
 		return nil
 	}}
 }
+
 func newEgressStatusCmd() *cobra.Command {
 	return &cobra.Command{Use: "status [name]", Short: "Show redacted egress runtime status", Args: cobra.MaximumNArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		store, app, e := openStore(cmd)
@@ -294,9 +401,13 @@ func newEgressStatusCmd() *cobra.Command {
 		if e != nil {
 			return e
 		}
-		st, e := eruntime.Call(app.Config.EgressRuntime.Root, n, eruntime.Request{Action: "status"})
-		if e != nil {
-			st.Error = e.Error()
+		var st eruntime.Status
+		if resp, err := daemon.Call(app.Config.DaemonRuntime.Root, daemon.Request{Action: "egress_status", Sandbox: n}); err == nil && resp.Egress != nil {
+			st = eruntime.Status{Running: resp.Egress.Running, PID: resp.PID, Listen: resp.Egress.Listen, CAFingerprint: resp.Egress.CAFingerprint}
+		} else if legacy, lerr := eruntime.Call(app.Config.EgressRuntime.Root, n, eruntime.Request{Action: "status"}); lerr == nil {
+			st = legacy
+		} else if err != nil {
+			st.Error = err.Error()
 		}
 		if jsonlEnabled(cmd) {
 			emitJSONL("egress_status", map[string]any{"sandbox": n, "configured": sb, "runtime": st})
@@ -331,23 +442,15 @@ func newEgressVerifyCmd() *cobra.Command {
 		if sb.EgressMode != "proxy_only" {
 			return fmt.Errorf("sandbox %s is not configured for proxy_only", n)
 		}
-		runner := newRunner(app)
-		proxyHost := app.Config.EgressRuntime.GuestHost
-		proxyPort := strconv.Itoa(sb.EgressPort)
-		script := `set -eu
-nft list table inet kaas_egress | grep -q 'policy drop'
-nft list table inet kaas_egress | grep -q ` + shellQuote(strconv.Itoa(sb.EgressPort)) + `
-timeout 3 bash -c '</dev/tcp/` + proxyHost + `/` + proxyPort + `'
-! timeout 3 bash -c '</dev/tcp/1.1.1.1/443'
-! timeout 3 bash -c '</dev/tcp/8.8.8.8/53'
-! timeout 3 bash -c '</dev/tcp/93.184.216.34/443'
-! timeout 3 bash -c 'exec 3<>/dev/udp/1.1.1.1/53; printf x >&3'
-! timeout 3 bash -c 'exec 3<>/dev/udp/8.8.8.8/53; printf x >&3'
-! env -i PATH=/usr/bin:/bin timeout 3 bash -c '</dev/tcp/1.1.1.1/443'
-`
-		if e = runner.AdHoc(cmd.Context(), *sb, "shell", script, true); e != nil {
-			recordEvent(store, n, "egress_verify", "failed", e.Error())
-			return fmt.Errorf("proxy_only bypass verification failed: %w", e)
+		cl, err := guest.Dial(cmd.Context(), guest.EndpointFromSandbox(*sb))
+		if err != nil {
+			recordEvent(store, n, "egress_verify", "failed", err.Error())
+			return err
+		}
+		defer cl.Close()
+		if err := cl.VerifyEgress(cmd.Context(), app.Config.EgressRuntime.GuestHost, sb.EgressPort); err != nil {
+			recordEvent(store, n, "egress_verify", "failed", err.Error())
+			return fmt.Errorf("proxy_only bypass verification failed: %w", err)
 		}
 		recordEvent(store, n, "egress_verify", "ok", "direct IP, DNS TCP/UDP, raw TCP, clean environment denied")
 		printStyled(cmd, styleSuccess, "Verified unprivileged proxy-only boundary for %s\n", n)

@@ -106,6 +106,25 @@ func (s *Store) MarkCommandsLost(sandbox string) error {
 	return err
 }
 
+// RunningCommandSandboxes returns the set of sandbox names that currently have
+// at least one detached command in running status.
+func (s *Store) RunningCommandSandboxes() (map[string]bool, error) {
+	rows, err := s.db.Query(`SELECT DISTINCT sandbox FROM sandbox_commands WHERE status = ?`, CmdRunning)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		out[name] = true
+	}
+	return out, rows.Err()
+}
+
 func scanCommand(row scannable) (*Command, error) {
 	var c Command
 	var cwd, ended sql.NullString

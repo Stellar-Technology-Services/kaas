@@ -48,12 +48,13 @@ workspace:
   #     scheme: http
 
 # Optional, versioned egress policy. This declares destinations and SecretSpec
-# key identifiers only—never secret values. proxy_preferred is not an enforced
-# boundary; proxy_only is reserved until a platform enforcement backend exists.
+# key identifiers only—never secret values. Use proxy_only for unprivileged
+# untrusted workloads, or proxy_preferred for compatibility testing.
 # egress:
 #   schema_version: 1
-#   mode: proxy_preferred
+#   mode: proxy_only
 #   default: deny
+#   presets: [anthropic, github, npm, pypi, golang]
 #   rules:
 #     - host: github.com                  # reachable without a credential
 #     - host: api.github.com

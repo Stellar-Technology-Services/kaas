@@ -7,6 +7,69 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Unified host daemon (`kaas daemon`).** One auto-started background process
+  (`start` / `stop` / `status` / `serve` / `install` / `uninstall`) now owns
+  multi-sandbox in-process egress proxies, loopback `*.kaas.test` HTTP ingress
+  + DNS + auto-reconnecting native Go SSH forwards, auto-stop deadline
+  enforcement (respecting active jobs and running detached guest commands), and
+  the embedded web dashboard.
+- **Built-in Declarative Go Step Engine (`internal/provision`) + `mise` + opt-in `devbox`.**
+  Replaces Ansible's convergence model with zero host dependencies: declare
+  `provision:` (`apt`, `tools` via `mise`, `npm_global`, `agents`, `devbox`,
+  `herdr`, `files` with SHA-256 + mode checks, `systemd` units, and custom
+  `check`/`run` `steps`) in `~/.kaas/kaas.yaml`. `kaas check <name>` performs a
+  real native dry-run (`OK` / `WOULD CHANGE`), and `kaas provision` / `kaas agents`
+  emit per-step `OK` / `CHANGED` tables and `provision_step` JSONL events.
+- **First-class `mise.toml` and opt-in `devbox.json` workspace support.**
+  During `kaas up` / `kaas setup`, KaaS auto-detects `mise.toml` / `.mise.toml`
+  / `.tool-versions` (running `mise trust && mise install`) and `devbox.json`
+  (installing Determinate Nix + Devbox, running `devbox install`, and wiring
+  `devbox shellenv`). Added `mise` and `nix` curated egress presets.
+- **Native Go SSH guest engine (`internal/guest`).** Day-to-day guest
+  operations (`pubkey`, `ping`, `checkout`, `varlock`, `setup`, `secrets deploy`,
+  `egress configure`, `egress verify`, `provision`, `agents`, `pre-stop`) now
+  run directly over pure-Go SSH without requiring Ansible or Python on the host.
+  Ansible remains opt-in (`provisioner: ansible`).
+- **Direct Lima VM provider (`internal/lima`).** `provider: auto | lima | colima`
+  supports running Ubuntu VMs directly via `limactl` with no Colima wrapper
+  required (`auto` keeps Colima if installed, or uses Lima directly).
+- **Golden base template (`kaas base build | status | rm`).** `kaas up` now
+  automatically clones `kaas-base` when present (pass `--no-base` to opt out).
+- **Composable egress presets (`egress.presets`, `kaas egress presets`).**
+  Built-in presets for `anthropic`, `openai`, `google`, `openrouter`,
+  `deepseek`, `github`, `github-public`, `npm`, `pypi`, `golang`, and `crates`.
+  `kaas up --trust untrusted` automatically enables package registries, GitHub,
+  and whichever LLM provider keys exist on the host.
+- **Flexible host secret sources (`secrets.sources`).** Resolves credentials
+  from host environment variables, an optional host-only dotenv file, and/or
+  SecretSpec — so KaaS works without installing `secretspec`.
+- **CLI agent & log ergonomics.** `kaas agent <sandbox> -- <prompt>` launches
+  `pi` / `omp` / `claude` / `codex` / `prime-agent` directly from the CLI;
+  `kaas logs [name] [phase]` tails phase logs; `kaas up` inside a Git repo now
+  auto-infers sandbox name, origin remote, and branch when omitted.
+
+### Fixed
+
+- **Streaming HTTPS egress proxy.** `internal/egress/proxy` now streams
+  upstream HTTP/HTTPS responses chunk-by-chunk (no whole-body `bytes.Buffer`
+  buffering or 30s write timeout) and caches leaf TLS certificates per host so
+  streaming LLM SSE responses and large downloads work cleanly.
+- **Strict persisted contract authority on resume.** `kaas start`, `kaas setup`,
+  `kaas egress configure`, and `kaas egress reload` now read egress policy,
+  `git_auth`, and Varlock config strictly from the persisted contract rather
+  than the caller's CWD `kaas.yaml`.
+- **Enforced concurrency lock.** Migration `006_operation_locks.sql` adds a
+  partial unique index on active `sandbox_operations` so concurrent mutations
+  for the same sandbox fail fast with `ErrOperationInProgress`.
+- **Egress port allocation, `list --repo`, and JSONL errors.** Egress ports now
+  allocate via `sandbox.NextPort(portBase, store.UsedEgressPorts())`;
+  `kaas list --repo` now matches `repo_name` and `repo_path` as documented;
+  `output.jsonl: true` now emits structured JSONL error records on failure.
+
+---
+
 Borrowed from a study of boat.dev's sandbox ergonomics
 (`notes/boat-dev-ui-borrowings.md`): the local web UI now drives the CLI, and
 the CLI gains presets, templates, auto-stop, and detached guest commands.

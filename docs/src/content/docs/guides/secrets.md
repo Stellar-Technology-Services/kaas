@@ -3,7 +3,13 @@ title: Secrets & SecretSpec
 description: How kaas declares secrets in secretspec.toml, stores values in a keyring, and deploys them onto a sandbox VM.
 ---
 
-Secrets are managed with [SecretSpec](https://secretspec.dev/): the **contract** (which keys exist) is committed in [`secretspec.toml`](https://github.com/Stellar-Technology-Services/kaas/blob/main/secretspec.toml); the **values** live in a provider (recommended: the OS keyring) and are never committed.
+Host secrets can be resolved from three layered sources configured in `~/.kaas/kaas.yaml` (`secrets.sources`, default `[env, dotenv, secretspec]`, later wins):
+
+1. **Host environment variables** (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GITHUB_TOKEN`, `GOOGLE_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, plus any key referenced by egress rules).
+2. **Optional host-only dotenv file** (`secrets.env_file`, never committed).
+3. **[SecretSpec](https://secretspec.dev/)** (recommended for OS keyring storage and per-sandbox profile overrides).
+
+Secrets are streamed directly over SSH stdin into the guest (never written to host `/tmp` files) or sent over the unified daemon's `0600` control socket for delegated egress.
 
 ## Choose a credential model
 

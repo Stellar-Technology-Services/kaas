@@ -3,7 +3,6 @@ package cli
 import (
 	"errors"
 	"fmt"
-	"path/filepath"
 
 	"github.com/Stellar-Technology-Services/kaas/internal/sandbox/lifecycle"
 	"github.com/spf13/cobra"
@@ -61,7 +60,7 @@ func newDestroyCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "destroy <name>",
-		Short: "Delete a Colima sandbox VM and remove it from the registry",
+		Short: "Delete a sandbox VM and remove it from the registry",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			store, app, err := openStore(cmd)
@@ -84,7 +83,6 @@ func newDestroyCmd() *cobra.Command {
 
 			if sb, err := loadSandbox(store, name); err == nil && sb.RepoPath != "" {
 				app.Config.RepoRoot = sb.RepoPath
-				app.Config.Paths.AnsibleDir = filepath.Join(sb.RepoPath, "ansible")
 			}
 
 			svc := newLifecycleService(store, app)
